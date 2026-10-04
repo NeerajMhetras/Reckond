@@ -32,15 +32,14 @@ def get_rating_weight(rating: int) -> float:
 
     return (rating - 5) / 5
 
+import time
+
 def recommend_for_user(
     db: Session,
     user_id: int,
     limit: int = 10
 ):
-    # --------------------------------
-    # Get user's ratings
-    # --------------------------------
-
+    start = time.perf_counter()
     ratings = (
         db.query(Rating)
         .filter(
@@ -48,6 +47,8 @@ def recommend_for_user(
         )
         .all()
     )
+    print("ratings query:", time.perf_counter() - start)
+
 
     # --------------------------------
     # Get user's entertainment logs
@@ -60,6 +61,8 @@ def recommend_for_user(
         )
         .all()
     )
+
+    print("ratings + logs:", time.perf_counter() - start)
 
     # --------------------------------
     # Items user has already seen
@@ -91,6 +94,7 @@ def recommend_for_user(
     # CONTENT-BASED SCORES
     # ================================================
 
+    content_start = time.perf_counter()
     content_scores = defaultdict(float)
 
     for rating in ratings:
@@ -109,6 +113,8 @@ def recommend_for_user(
             limit=20
         )
 
+        print("content: ", time.perf_counter() - content_start)
+
         for result in similar_items:
 
             media = result["media"]
@@ -120,6 +126,7 @@ def recommend_for_user(
             content_scores[media.id] += (
                 similarity * rating_weight
             )
+
 
     # ================================================
     # COLLABORATIVE SCORES

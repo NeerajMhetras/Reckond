@@ -12,6 +12,10 @@ _feature_cache = None
 def get_all_media_with_features(db: Session):
     global _feature_cache
 
+    print("1. START fetching media IDs", flush=True)
+
+    start = time.perf_counter()
+
     media_ids = tuple(
         media_id
         for (media_id,) in db.query(Entertainment.id)
@@ -19,8 +23,19 @@ def get_all_media_with_features(db: Session):
         .all()
     )
 
+    print(
+        f"2. FINISHED media IDs: {len(media_ids)} "
+        f"in {time.perf_counter() - start:.2f}s",
+        flush=True
+    )
+
     if _feature_cache and _feature_cache["media_ids"] == media_ids:
+        print("3. CACHE HIT", flush=True)
         return _feature_cache["media_ids"], _feature_cache["feature_texts"]
+
+    print("4. START fetching full media objects", flush=True)
+
+    start = time.perf_counter()
 
     media_list = (
         db.query(Entertainment)
@@ -29,6 +44,17 @@ def get_all_media_with_features(db: Session):
         .all()
     )
 
+    print(
+        f"5. FINISHED fetching media objects: "
+        f"{len(media_list)} in {time.perf_counter() - start:.2f}s",
+        flush=True
+    )
+
+    print("6. START building feature texts", flush=True)
+
+    start = time.perf_counter()
+
+
     feature_texts = [build_feature_text(media) for media in media_list]
     _feature_cache = {
         "media_ids": media_ids,
@@ -36,6 +62,12 @@ def get_all_media_with_features(db: Session):
         "vectorizer": None,
         "tfidf_matrix": None,
     }
+
+    print(
+        f"7. FINISHED building feature texts "
+        f"in {time.perf_counter() - start:.2f}s",
+        flush=True
+    )
 
     return media_ids, feature_texts
 
@@ -51,16 +83,24 @@ def build_tfidf_matrix(feature_texts):
 
     return vectorizer, tfidf_matrix
 
+import time
 def get_similar_media(
     db: Session,
     entertainment_id: int,
     limit: int = 10
 ):
 
-    media_ids, feature_texts = (
-        get_all_media_with_features(db)
-    )
+    print(f"START get_similar_media: {entertainment_id}", flush=True)
 
+    start = time.perf_counter()
+
+    media_ids, feature_texts = get_all_media_with_features(db)
+
+    print(
+        f"END get_all_media_with_features: "
+        f"{time.perf_counter() - start:.2f}s",
+        flush=True
+    )
     if not media_ids:
         return []
 

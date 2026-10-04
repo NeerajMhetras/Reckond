@@ -1,3 +1,4 @@
+
 def add_feature(features, value, weight=1):
 
     if value:
@@ -8,6 +9,7 @@ def add_feature(features, value, weight=1):
 
 def build_feature_text(media):
 
+    print(f"building features for media {media.id}", flush=True)
     features = []
 
     # -------------------------
@@ -18,7 +20,7 @@ def build_feature_text(media):
         features,
         media.title,
         weight=2
-    )
+    ) 
 
     add_feature(
         features,
