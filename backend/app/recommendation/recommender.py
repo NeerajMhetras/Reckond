@@ -1,15 +1,18 @@
 from collections import defaultdict
-
+import time
 from sqlalchemy.orm import Session
 
 from app.models.media.entertainment import Entertainment
 from app.models.interactions.entertainment_log import EntertainmentLog
 from app.models.interactions.rating import Rating
 
-from app.recommendation.content_based import get_similar_media
+# from app.recommendation.content_based import get_similar_media
+
+from app.recommendation.content_engine import get_content_model,get_content_scores
+
 from app.recommendation.popularity import get_popular_media
 
-from app.recommendation.collaborative import get_collaborative_recommendations
+from app.recommendation.collaborative_engine import get_collaborative_recommendations, get_collaborative_model
 
 from app.utils.media_serializer import build_media_response
 
@@ -32,7 +35,6 @@ def get_rating_weight(rating: int) -> float:
 
     return (rating - 5) / 5
 
-import time
 
 def recommend_for_user(
     db: Session,
@@ -97,47 +99,50 @@ def recommend_for_user(
     content_start = time.perf_counter()
     content_scores = defaultdict(float)
 
-    for rating in ratings:
+    content_model = get_content_model(db)
 
-        rating_weight = get_rating_weight(
-            rating.rating
-        )
+    content_score_array = get_content_scores(
+        content_model,
+        ratings
+    )
 
-        # Rating of 5 has no influence
-        if rating_weight == 0:
-            continue
+    if content_score_array is None:
+        content_scores = {}
+    else:
+        content_scores = {
+            media_id: float(content_score_array[index])
+            for index, media_id in enumerate(content_model.media_ids)
+            if media_id not in seen_ids
+        }
 
-        similar_items = get_similar_media(
-            db=db,
-            entertainment_id=rating.entertainment_id,
-            limit=20
-        )
-
-        print("content: ", time.perf_counter() - content_start)
-
-        for result in similar_items:
-
-            media = result["media"]
-            similarity = result["score"]
-
-            if media.id in seen_ids:
-                continue
-
-            content_scores[media.id] += (
-                similarity * rating_weight
-            )
-
+    print(f"Content scoring time take: {time.perf_counter() - content_start}")
 
     # ================================================
     # COLLABORATIVE SCORES
     # ================================================
 
-    collaborative_results = (
-        get_collaborative_recommendations(
-            db=db,
-            user_id=user_id,
-            limit=50
-        )
+    collaborative_start = time.perf_counter()
+
+    collaborative_model = get_collaborative_model(db)
+
+    print(
+        f"Collaborative model retrieval: "
+        f"{time.perf_counter() - collaborative_start:.4f}s",
+        flush=True,
+    )
+
+    scoring_start = time.perf_counter()
+
+    collaborative_results = get_collaborative_recommendations(
+        model=collaborative_model,
+        user_id=user_id,
+        limit=50,
+    )
+
+    print(
+        f"Collaborative scoring: "
+        f"{time.perf_counter() - scoring_start:.4f}s",
+        flush=True,
     )
 
     collaborative_scores = {

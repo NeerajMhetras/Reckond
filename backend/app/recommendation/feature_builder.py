@@ -9,7 +9,7 @@ def add_feature(features, value, weight=1):
 
 def build_feature_text(media):
 
-    print(f"building features for media {media.id}", flush=True)
+    # print(f"building features for media {media.id}", flush=True)
     features = []
 
     # -------------------------
