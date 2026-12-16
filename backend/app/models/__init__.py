@@ -31,3 +31,4 @@ from app.models.interactions.watchlist import Watchlist
 from app.models.interactions.rating import Rating
 from app.models.interactions.review import Review
 from app.models.interactions.entertainment_log import EntertainmentLog
+from app.models.ingestion_job import IngestionJob
