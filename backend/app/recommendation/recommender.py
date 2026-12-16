@@ -2,7 +2,7 @@ from collections import defaultdict
 import time
 from sqlalchemy.orm import Session
 
-from app.models.media.entertainment import Entertainment
+from app.recommendation.result_loader import load_recommendation_media
 from app.models.interactions.entertainment_log import EntertainmentLog
 from app.models.interactions.rating import Rating
 
@@ -306,18 +306,7 @@ def recommend_for_user(
 
     if _mark:
         _mark("ranking")
-    media_list = (
-        db.query(Entertainment)
-        .filter(
-            Entertainment.id.in_(media_ids)
-        )
-        .all()
-    )
-
-    media_map = {
-        media.id: media
-        for media in media_list
-    }
+    media_map = load_recommendation_media(db, media_ids)
 
     # --------------------------------
     # Build final response
