@@ -15,7 +15,7 @@ class MediaType(str, Enum):
 class Entertainment(Base):
     __tablename__ = "entertainment"
 
-    __table_args__ = (UniqueConstraint("external_source","external_id",name="uq_entertainment_external_source_id"),)
+    __table_args__ = (UniqueConstraint("external_source", "media_type", "external_id", name="uq_entertainment_source_type_id"),)
 
     id = Column(Integer, primary_key=True, index=True)
 

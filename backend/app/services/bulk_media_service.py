@@ -189,6 +189,7 @@ class BulkMediaService:
             for external_id in db.execute(
                 select(Entertainment.external_id).where(
                     Entertainment.external_source == source,
+                    Entertainment.media_type == media_type,
                     Entertainment.external_id.in_(external_ids),
                 )
             ).scalars()
@@ -228,7 +229,7 @@ class BulkMediaService:
                 pg_insert(Entertainment)
                 .values(entertainment_rows)
                 .on_conflict_do_nothing(
-                    index_elements=["external_source", "external_id"]
+                    index_elements=["external_source", "media_type", "external_id"]
                 )
             )
             entertainment_by_external_id = {
@@ -236,6 +237,7 @@ class BulkMediaService:
                 for media in db.execute(
                     select(Entertainment).where(
                         Entertainment.external_source == source,
+                        Entertainment.media_type == media_type,
                         Entertainment.external_id.in_(external_ids),
                     )
                 ).scalars()
@@ -360,7 +362,7 @@ class BulkMediaService:
             pg_insert(Entertainment)
             .values(entertainment_rows)
             .on_conflict_do_nothing(
-                index_elements=["external_source", "external_id"]
+                index_elements=["external_source", "media_type", "external_id"]
             )
         )
 

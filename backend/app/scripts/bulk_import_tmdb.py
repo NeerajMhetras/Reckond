@@ -123,6 +123,14 @@ def persist_batch(media_items: list[dict], media_type: MediaType) -> list[dict]:
     return results
 
 
+def get_existing_ids(external_ids: list[str], media_type: MediaType) -> set[str]:
+    db = SessionLocal()
+    try:
+        return BulkMediaService().get_existing_external_ids(db, external_ids, media_type)
+    finally:
+        db.close()
+
+
 async def import_batch(
     external_ids: list[str],
     media_type: MediaType,
@@ -133,18 +141,24 @@ async def import_batch(
 ) -> list[dict]:
     started_at = time.perf_counter()
     results = []
+    external_ids = list(dict.fromkeys(str(external_id) for external_id in external_ids))
     total = len(external_ids)
 
     for start in range(0, total, batch_size):
         batch_ids = external_ids[start : start + batch_size]
+        existing_ids = await asyncio.to_thread(get_existing_ids, batch_ids, media_type)
+        skipped = [
+            {"success": False, "skipped": True, "external_id": external_id, "title": None}
+            for external_id in batch_ids if external_id in existing_ids
+        ]
         media_items = await fetch_batch(
-            external_ids=batch_ids,
+            external_ids=[external_id for external_id in batch_ids if external_id not in existing_ids],
             media_type=media_type,
             provider=provider,
             client=client,
             concurrency=concurrency,
         )
-        batch_results = await asyncio.to_thread(persist_batch, media_items, media_type)
+        batch_results = skipped + await asyncio.to_thread(persist_batch, media_items, media_type)
         results.extend(batch_results)
 
         for result in batch_results:

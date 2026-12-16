@@ -175,7 +175,7 @@ Important modeled data includes:
 - Game details and linked platforms.
 - Ratings, reviews, watchlist entries, and entertainment activity logs.
 
-Ratings, reviews, and watchlist entries enforce one record per user/media pair. Entertainment records are deduplicated by `(external_source, external_id)`. Interaction foreign keys use cascade deletes where defined.
+Ratings, reviews, and watchlist entries enforce one record per user/media pair. Entertainment records are deduplicated by `(external_source, media_type, external_id)`. Interaction foreign keys use cascade deletes where defined.
 
 ## External API Providers
 
@@ -383,7 +383,7 @@ Each importer:
 - Reuses a provider and HTTP client where supported.
 - Controls API concurrency with a configurable semaphore.
 - Deduplicates provider results before persistence.
-- Checks existing records by `(external_source, external_id)` and skips them.
+- Checks existing records by `(external_source, media_type, external_id)` and skips them.
 - Uses bulk inserts and one transaction per database batch.
 - Reports imported, skipped, and failed items without stopping the whole import for one API failure.
 
