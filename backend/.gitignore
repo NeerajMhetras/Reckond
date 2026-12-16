@@ -18,3 +18,7 @@ venv/
 # Frontend
 node_modules/
 dist/
+
+# Local performance reports
+benchmark-results/
+*.benchmark.json

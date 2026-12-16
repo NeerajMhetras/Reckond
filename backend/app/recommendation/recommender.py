@@ -39,7 +39,8 @@ def get_rating_weight(rating: int) -> float:
 def recommend_for_user(
     db: Session,
     user_id: int,
-    limit: int = 10
+    limit: int = 10,
+    *, _mark=None,
 ):
     start = time.perf_counter()
     ratings = (
@@ -70,6 +71,8 @@ def recommend_for_user(
     # Items user has already seen
     # --------------------------------
 
+    if _mark:
+        _mark()
     seen_ids = {
         log.entertainment_id
         for log in logs
@@ -85,7 +88,11 @@ def recommend_for_user(
     # No ratings → popularity fallback
     # --------------------------------
 
+    if _mark:
+        _mark("seen_filter")
     if not ratings:
+        if _mark:
+            _mark(fallback=True)
         return get_popular_media(
             db=db,
             user_id=user_id,
@@ -96,6 +103,8 @@ def recommend_for_user(
     # CONTENT-BASED SCORES
     # ================================================
 
+    if _mark:
+        _mark()
     content_start = time.perf_counter()
     content_scores = defaultdict(float)
 
@@ -106,6 +115,8 @@ def recommend_for_user(
         ratings
     )
 
+    if _mark:
+        _mark("content_candidates")
     if content_score_array is None:
         content_scores = {}
     else:
@@ -115,6 +126,8 @@ def recommend_for_user(
             if media_id not in seen_ids
         }
 
+    if _mark:
+        _mark("content_selection")
     print(f"Content scoring time take: {time.perf_counter() - content_start}")
 
     # ================================================
@@ -131,6 +144,8 @@ def recommend_for_user(
         flush=True,
     )
 
+    if _mark:
+        _mark()
     scoring_start = time.perf_counter()
 
     collaborative_results = get_collaborative_recommendations(
@@ -139,12 +154,16 @@ def recommend_for_user(
         limit=50,
     )
 
+    if _mark:
+        _mark("collaborative_candidates")
     print(
         f"Collaborative scoring: "
         f"{time.perf_counter() - scoring_start:.4f}s",
         flush=True,
     )
 
+    if _mark:
+        _mark()
     collaborative_scores = {
         media_id: score
         for media_id, score in collaborative_results
@@ -155,6 +174,8 @@ def recommend_for_user(
     # NORMALIZE CONTENT SCORES
     # ================================================
 
+    if _mark:
+        _mark("seen_filter")
     if content_scores:
 
         max_content = max(
@@ -226,6 +247,8 @@ def recommend_for_user(
     )
 
     if not candidate_ids:
+        if _mark:
+            _mark(fallback=True)
         return get_popular_media(
             db=db,
             user_id=user_id,
@@ -264,6 +287,8 @@ def recommend_for_user(
     # RANK
     # ================================================
 
+    if _mark:
+        _mark("normalize_combine")
     ranked = sorted(
         recommendation_scores.items(),
         key=lambda x: x[1],
@@ -279,6 +304,8 @@ def recommend_for_user(
         for media_id, _ in ranked[:limit]
     ]
 
+    if _mark:
+        _mark("ranking")
     media_list = (
         db.query(Entertainment)
         .filter(
@@ -296,7 +323,9 @@ def recommend_for_user(
     # Build final response
     # --------------------------------
 
-    return [
+    if _mark:
+        _mark("database_retrieval")
+    response = [
         {
             "media": build_media_response(
                 media_map[media_id]
@@ -306,3 +335,6 @@ def recommend_for_user(
         for media_id, score in ranked[:limit]
         if media_id in media_map
     ]
+    if _mark:
+        _mark("media_serialization")
+    return response

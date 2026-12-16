@@ -129,12 +129,14 @@ def load_media_for_features(db: Session):
     )
 
 
-def build_content_model(db: Session) -> ContentModel:
+def build_content_model(db: Session, *, _mark=None) -> ContentModel:
 
 	
     start = time.perf_counter()
     
     media_list = load_media_for_features(db)
+    if _mark:
+        _mark("metadata_load")
 
     print(
         f"Loaded {len(media_list)} media in "
@@ -143,10 +145,14 @@ def build_content_model(db: Session) -> ContentModel:
     )
     start = time.perf_counter()
 
+    if _mark:
+        _mark()
     feature_texts = [
         build_feature_text(media)
         for media in media_list
     ]
+    if _mark:
+        _mark("features")
     print(
         f"Built {len(feature_texts)} feature texts in "
         f"{time.perf_counter() - start:.2f}s",
@@ -164,7 +170,11 @@ def build_content_model(db: Session) -> ContentModel:
         stop_words="english"
     )
 
+    if _mark:
+        _mark()
     tfidf_matrix = vectorizer.fit_transform(feature_texts)
+    if _mark:
+        _mark("tfidf")
 
     media_id_to_index = {
         media_id: index
@@ -246,13 +256,16 @@ from sklearn.metrics.pairwise import cosine_similarity
 
 def get_content_scores(
     model: ContentModel,
-    ratings
+    ratings,
+    *, _mark=None,
 ):
 
     preference_vector = build_user_preference_vector(
         model,
         ratings
     )
+    if _mark:
+        _mark("preference")
     if preference_vector.nnz == 0:
         return None
 
@@ -261,4 +274,6 @@ def get_content_scores(
         model.tfidf_matrix
     )[0]
 
+    if _mark:
+        _mark("similarity")
     return scores

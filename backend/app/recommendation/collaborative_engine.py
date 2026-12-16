@@ -37,9 +37,11 @@ class CollaborativeModel:
 _collaborative_model: CollaborativeModel | None = None
 
 
-def build_collaborative_model(db: Session) -> CollaborativeModel:
+def build_collaborative_model(db: Session, *, _mark=None) -> CollaborativeModel:
 
     ratings = db.query(Rating).all()
+    if _mark:
+        _mark("ratings_load")
 
     user_ratings = defaultdict(dict)
     item_vectors = defaultdict(dict)
@@ -141,6 +143,7 @@ def get_collaborative_recommendations(
     model: CollaborativeModel,
     user_id: int,
     limit: int = 20,
+    *, _mark=None,
 ) -> list[tuple[int, float]]:
     """Score items using a prebuilt model."""
 
@@ -162,6 +165,8 @@ def get_collaborative_recommendations(
         if not target_vector:
             continue
 
+        if _mark:
+            _mark()
         target_users = target_vector.keys()
         candidate_common_users = defaultdict(int)
 
@@ -171,6 +176,8 @@ def get_collaborative_recommendations(
                 if candidate_id not in rated_items:
                     candidate_common_users[candidate_id] += 1
 
+        if _mark:
+            _mark("candidate_retrieval")
         for candidate_id, common_count in candidate_common_users.items():
             if common_count < MIN_COMMON_USERS:
                 continue
@@ -180,6 +187,8 @@ def get_collaborative_recommendations(
             if not candidate_vector:
                 continue
 
+            if _mark:
+                _mark()
             similarity = cosine_similarity(
                 target_vector,
                 candidate_vector,
@@ -187,6 +196,8 @@ def get_collaborative_recommendations(
                 model.vector_norms[candidate_id],
             )
 
+            if _mark:
+                _mark("similarity")
             if similarity > 0:
                 recommendations[candidate_id] += similarity * user_rating
 
