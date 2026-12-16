@@ -12,13 +12,23 @@ Run as a non-root user with initdb, pg_ctl and createdb on PATH.
 source .venv/bin/activate
 python -m pytest -q -rs tests
 python -m alembic heads
-python -m alembic upgrade 0ded290d5ddc:a98aef2d13cf --sql
+python -m alembic upgrade a98aef2d13cf:e17c1c0a9ea6 --sql
 ```
 
 The tests mock TMDB and migrate a temporary PostgreSQL cluster on a private
 Unix socket with TCP disabled. Each PostgreSQL test gets its own database.
 SQLite checks exercise lifecycle and persistence logic. PostgreSQL tests
 also exercise row locking and overlapping workers.
+
+Revision `e17c1c0a9ea6` follows `41c3f5ef9b24`. It adds nullable discovery_key
+and reported_pages to ingestion_jobs, a unique index for active discovery
+keys, and the backfill_plans and backfill_partitions tables. Existing job
+values are preserved. If the schedule migration is already installed, use
+`python -m alembic upgrade 41c3f5ef9b24:e17c1c0a9ea6 --sql` to preview only
+the remaining step. Stop existing producers before upgrading.
+
+Revision `41c3f5ef9b24` adds ingestion_schedules and its due-time index.
+Existing catalog and job rows are unchanged.
 
 Revision `a98aef2d13cf` widens only movie_details.revenue from INTEGER to
 BIGINT. Allow for an exclusive lock and table rewrite. Stop workers before
@@ -32,7 +42,7 @@ lease as abandoned. After checking the target database, run manually:
 
 ```bash
 python -m alembic current
-python -m alembic upgrade a98aef2d13cf
+python -m alembic upgrade e17c1c0a9ea6
 python -m alembic current
 ```
 
@@ -63,13 +73,156 @@ cancelled and the job goes back to pending without spending a retry.
 A database write already underway finishes before shutdown. A hard kill
 leaves the last committed checkpoint for lease recovery.
 
+## Discovery and historical imports
+
+```bash
+python -m app.scripts.ingestion create movie --endpoint trending --time-window day
+python -m app.scripts.ingestion create series --endpoint trending --time-window week
+python -m app.scripts.ingestion create movie --endpoint discover --start-date 2020-01-01 --end-date 2020-12-31 --genres 18 35 --language fr --sort-by primary_release_date.asc --start-page 3 --max-pages 4
+python -m app.scripts.ingestion create series --endpoint discover --start-date 2010-01-01 --end-date 2014-12-31 --language hi --sort-by first_air_date.asc --pages 5
+```
+
+The provider is TMDB and the job type is discover for all four endpoints.
+Existing popular and top_rated jobs retain their page counts and absolute
+next-page cursors. For paginated endpoints, start_page defaults to 1 and
+pages defaults to 1. The CLI accepts --max-pages as an alias for --pages.
+A start of 3 and count of 4 requests pages 3 through 6 at most. The range
+must fit within [pages 1 through 500](https://developer.themoviedb.org/docs/errors).
+The worker stops early at the reported total. Trending uses one day or week
+snapshot. The [movie](https://developer.themoviedb.org/reference/trending-movies)
+and [TV](https://developer.themoviedb.org/reference/trending-tv) trending
+references do not document a page parameter.
+
+For filtered discovery, start_date and end_date are inclusive YYYY-MM-DD
+bounds. They map to primary_release_date.gte/lte for
+[movies](https://developer.themoviedb.org/reference/discover-movie) and
+first_air_date.gte/lte for [TV](https://developer.themoviedb.org/reference/discover-tv).
+Genres are positive TMDB IDs joined with commas (all requested genres).
+Language filters the original language with a lowercase two-letter code.
+Both media support popularity, vote_count and vote_average sorts. Movies
+also support primary_release_date, revenue, title and original_title.
+Series support first_air_date, name and original_name. Append .asc or .desc.
+
+### Queue admission and monitoring
+
+Configure the same values for every scheduler and backfill producer, using
+environment variables or backend/.env. Restart processes to pick up changes.
+
+| Setting | Default | Meaning |
+| --- | ---: | --- |
+| INGESTION_MAX_PENDING | 100 | Maximum total pending jobs before deferring new automatic work |
+| INGESTION_MAX_ACTIVE | 100 | Maximum pending plus running jobs created by schedules and backfills |
+| INGESTION_BACKFILL_BATCH | 20 | Maximum partition assignments per submission or resume |
+
+Zero pauses new automatic admission for either queue limit. The batch limit
+must be positive. Use a smaller --limit per submission if desired.
+
+```bash
+python -m app.scripts.ingestion jobs --status pending
+python -m app.scripts.ingestion jobs --status running
+python -m app.scripts.ingestion jobs --status completed
+python -m app.scripts.ingestion jobs --status failed
+python -m app.scripts.ingestion queue-stats
+python -m app.scripts.ingestion catalog-counts
+```
+
+The queue command reports each job state and active_scheduled (including
+backfills). Catalog counts group entertainment records by provider and media
+type. Monitoring commands do not claim jobs.
+
+Scheduler and backfill producers serialize capacity checks and inserts with
+one PostgreSQL transaction advisory lock. Busy schedulers return to polling.
+An explicit backfill waits for the lock. Equivalent active work is shared even
+at capacity. The SHA-256 key covers provider, media, type, validated endpoint
+path, normalized query, and absolute page range. Defaults, sorted unique
+genre IDs and equivalent page options produce the same key. A partial unique
+index covers active managed jobs. Completed recurring work is eligible for
+the next scheduled interval.
+
+Explicit manual job creation remains independent. Existing active manual and
+legacy jobs are considered when matching work. Manual creation, recovery
+and retries can increase pending counts beyond the admission threshold.
+They do not discard or throttle already accepted work. The active managed
+count excludes legacy jobs without keys. Deploy all producers together.
+
+### Historical backfills
+
+Preview either mode offline. This prints the initial windows without
+database queries, writes, TMDB calls or verified coverage.
+
+```bash
+python -m app.scripts.ingestion backfill movie --start-date 2020-01-01 --end-date 2020-12-31 --window month --pages 10 --mode sample --dry-run
+python -m app.scripts.ingestion backfill series --start-date 1990-01-01 --end-date 2020-12-31 --window year --pages 25 --mode exhaustive --dry-run
+```
+
+To enqueue at most five windows, omit --dry-run. The output includes
+plan_id, newly enqueued job IDs, linked existing jobs, capacity deferral and
+the next unmaterialized date. Use the returned plan_id below.
+
+```bash
+python -m app.scripts.ingestion backfill series --start-date 1990-01-01 --end-date 2020-12-31 --window year --pages 25 --mode exhaustive --limit 5
+read -r -p "Plan ID " PLAN_ID
+python -m app.scripts.ingestion backfill-status "$PLAN_ID"
+python -m app.scripts.ingestion backfill-resume "$PLAN_ID" --limit 5
+```
+
+Each submission commits partition assignments, queued jobs and the calendar
+cursor together. Identical submissions resume the same plan. A window
+deferred at capacity is saved and considered first on resume. Pending,
+running and completed matching jobs may be linked to different plans.
+Intervals include both endpoints, clip partial months or years, and handle
+leap years. The page budget applies per window and defaults to one page.
+
+Run a worker separately. Discovery during ordinary execution records the
+highest observed page count with the checkpoint. When total_results is
+present the worker also checks the equivalent number of 20-result pages.
+The planner itself makes no API requests. Recheck status after worker
+execution and repeat bounded resume when capacity is available or the
+report indicates resume_required. The recurring scheduler does not submit
+additional backfill batches on its own.
+
+* sample is the default. It never reports complete. It returns sampled for
+  fully visited samples and partial for truncated or unverifiable windows.
+* exhaustive requires page 1. On resume, completed windows exceeding the
+  page budget or TMDB's 500-page ceiling split into two inclusive, disjoint
+  date ranges. Further resumes repeat this as needed. If one day still
+  exceeds the budget, the plan stays partial. Consider a larger page budget
+  up to 500 or narrower filters.
+* Status lists unresolved date ranges, job IDs and reasons. Failed jobs,
+  unknown totals and unvisited pages prevent complete coverage. A failed
+  job needs investigation. Resume does not reset retry limits.
+* complete means the worker visited all reported pages of every final
+  exhaustive partition. TMDB results can change during ingestion, so this
+  is a page-coverage measure, not a guarantee of catalog completeness.
+
+### Persistent schedules
+
+```bash
+python -m app.scripts.ingestion schedule create daily-movies movie --endpoint trending --time-window day --interval-seconds 86400
+python -m app.scripts.ingestion schedule create weekly-tv series --endpoint popular --pages 5 --interval-seconds 604800 --next-run-at 2027-01-01T00:00:00Z --disabled
+python -m app.scripts.ingestion schedule list
+python -m app.scripts.ingestion schedule enable weekly-tv
+python -m app.scripts.ingestion schedule disable weekly-tv
+python -m app.scripts.ingestion scheduler --once
+python -m app.scripts.ingestion scheduler --poll 30
+```
+
+Run the scheduler separately from the worker. No schedules are seeded.
+New schedules default to enabled and due immediately. Explicit timestamps
+require a UTC offset and are normalized to UTC. Disabling a schedule leaves
+queued jobs intact. Re-enabling preserves its due time.
+
+Each poll locks up to 100 due rows with FOR UPDATE SKIP LOCKED. Job creation
+and advancing next_run_at commit together. Missed intervals coalesce into
+one run on the original cadence. A busy queue leaves the original due
+time intact. When an equivalent active job exists, the schedule links to
+that job and advances without enqueueing a duplicate. last_run_at records
+the last new assignment. Invalid stored settings disable the schedule and
+log its ID. SIGINT and SIGTERM stop polling after the current transaction.
+Restarting reads persisted due times, including missed and deferred work.
+
 ## Job and transaction contract
 
-Only provider TMDB, type discover and media movie or series are supported.
-Discovery parameters are endpoint (top_rated by default, or popular) and
-pages (default 1, integer 1 through 500). Processing starts at page 1 and
-stops at the smaller of the requested count and TMDB's reported total.
-See [TMDB pagination errors](https://developer.themoviedb.org/docs/errors).
 Unsupported jobs fail permanently. Keep credentials out of job parameters.
 
 1. Each poll recovers up to 100 expired attempts, then claims with

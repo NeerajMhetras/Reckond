@@ -25,15 +25,24 @@ tmdb_retry = retry(
 )
 
 
-async def discover_page(client, api_key, media_type, endpoint, page):
+async def discover_page(client, api_key, path, page, query=None):
+    params = {"api_key": api_key, **(query or {})}
+    if not path.startswith("trending/"):
+        params["page"] = page
     response = await client.get(
-        f"{TMDB_BASE_URL}/{media_type}/{endpoint}",
-        params={"api_key": api_key, "page": page},
+        f"{TMDB_BASE_URL}/{path}", params=params,
     )
     response.raise_for_status()
     data = response.json()
     ids = list(dict.fromkeys(str(item["id"]) for item in data["results"]))
-    return ids, data.get("total_pages", 500)
+    total = data.get("total_pages")
+    if type(total) is not int or total < 0:
+        raise ValueError("Missing or invalid TMDB page count")
+    # Discover can report more results than its accessible pages expose.
+    results = data.get("total_results")
+    if path.startswith("discover/") and type(results) is int:
+        total = max(total, (results + 19) // 20)
+    return ids, total
 
 
 @tmdb_retry
@@ -46,7 +55,7 @@ async def get_tmdb_ids(
 ) -> list[str]:
     ids = []
     for page in range(1, pages + 1):
-        page_ids, _ = await discover_page(client, api_key, media_type, endpoint, page)
+        page_ids, _ = await discover_page(client, api_key, f"{media_type}/{endpoint}", page)
         ids.extend(page_ids)
         print(f"Collected {media_type} page {page}/{pages}")
     return list(dict.fromkeys(ids))

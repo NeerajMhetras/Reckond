@@ -7,34 +7,15 @@ from datetime import date
 import httpx
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.models.media.entertainment import MediaType
 from app.scripts.bulk_import_tmdb import discover_page, fetch_batch
 from app.services.bulk_media_service import BulkMediaService
 from app.services.ingestion_errors import database_failure
 from app.services.ingestion_job_service import IngestionJobService, JobConflict
 from app.services.providers.tmdb import TMDBProvider
+from app.services.providers.tmdb_discovery import InvalidJob, validate
 from app.services.providers.tmdb_worker_client import TransientTMDBError
 
 log = logging.getLogger(__name__)
-
-
-class InvalidJob(ValueError):
-    pass
-
-
-def validate(provider, media_type, job_type, params):
-    if (provider != "TMDB" or job_type != "discover"
-            or media_type not in (MediaType.MOVIE, MediaType.SERIES)):
-        raise InvalidJob("Expected TMDB discover job for movie or series")
-    if not isinstance(params, dict) or params.keys() - {"pages", "endpoint"}:
-        raise InvalidJob("Supported parameters are endpoint and pages")
-    endpoint = params.get("endpoint", "top_rated")
-    pages = params.get("pages", 1)
-    if endpoint not in ("top_rated", "popular"):
-        raise InvalidJob("Expected top_rated or popular")
-    if type(pages) is not int or not 1 <= pages <= 500:
-        raise InvalidJob("Pages must be an integer between 1 and 500")
-    return endpoint, pages
 
 
 class IngestionWorker:
@@ -57,9 +38,10 @@ class IngestionWorker:
         with self.jobs.sessions() as db:
             return self.media.get_existing_external_ids(db, ids, media_type)
 
-    async def fetch_page(self, media_type, endpoint, page):
-        path = "movie" if media_type == MediaType.MOVIE else "tv"
-        ids, total = await discover_page(self.client, self.provider.api_key, path, endpoint, page)
+    async def fetch_page(self, media_type, discovery, page):
+        ids, total = await discover_page(
+            self.client, self.provider.api_key, discovery.path, page, discovery.query
+        )
         if type(total) is not int or total < 0 or any(not i.isdecimal() for i in ids):
             raise ValueError("Invalid discovery response")
         existing = await asyncio.to_thread(self._existing, ids, media_type)
@@ -73,12 +55,13 @@ class IngestionWorker:
             item["release_date"] = date.fromisoformat(released) if released else None
         return len(ids), total, items
 
-    def _commit_page(self, job, items, discovered, cursor):
+    def _commit_page(self, job, items, discovered, cursor, total=None):
         with self.jobs.sessions(expire_on_commit=False) as db, db.begin():
             inserted = self.media.insert_tmdb_batch(db, items, job.media_type)
             # A lost lease or stale version rolls back all writes in this page.
             return self.jobs.update_progress(
                 job, db=db, cursor=cursor,
+                reported_pages=max(job.reported_pages or 0, total) if total is not None else None,
                 items_discovered=job.items_discovered + discovered,
                 items_imported=job.items_imported + len(inserted),
                 items_skipped=job.items_skipped + discovered - len(inserted),
@@ -87,16 +70,12 @@ class IngestionWorker:
     async def _execute(self, job):
         page = 1
         try:
-            endpoint, pages = validate(job.provider, job.media_type, job.job_type, job.discovery_params)
-            page = job.cursor.get("page", 1)
-            if (job.cursor.keys() - {"page", "done"}
-                    or type(page) is not int or not 1 <= page <= pages + 1
-                    or type(job.cursor.get("done", False)) is not bool):
-                raise InvalidJob("Invalid page checkpoint")
-            while not job.cursor.get("done") and page <= pages:
+            discovery = validate(job.provider, job.media_type, job.job_type, job.discovery_params)
+            page = discovery.resume(job.cursor)
+            while not job.cursor.get("done") and page <= discovery.last:
                 if self.stop.is_set():
                     return await asyncio.to_thread(self.jobs.release, job)
-                fetch = asyncio.create_task(self.fetch_page(job.media_type, endpoint, page))
+                fetch = asyncio.create_task(self.fetch_page(job.media_type, discovery, page))
                 stopping = asyncio.create_task(self.stop.wait())
                 try:
                     while True:
@@ -114,8 +93,8 @@ class IngestionWorker:
                     fetch.cancel()
                     stopping.cancel()
                     await asyncio.gather(fetch, stopping, return_exceptions=True)
-                cursor = {"page": page + 1, "done": page >= min(total, pages)}
-                job = await asyncio.to_thread(self._commit_page, job, items, discovered, cursor)
+                cursor = {"page": page + 1, "done": page >= min(total, discovery.last)}
+                job = await asyncio.to_thread(self._commit_page, job, items, discovered, cursor, total)
                 page += 1
             return await asyncio.to_thread(self.jobs.complete, job)
         except JobConflict:

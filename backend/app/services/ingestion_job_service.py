@@ -35,14 +35,19 @@ class IngestionJobService:
 
     def create(self, provider: str, media_type: MediaType, job_type: str,
                discovery_params: dict | None = None, *, max_retries: int = 3) -> Job:
-        job = Job(provider=provider.strip(), media_type=MediaType(media_type),
+        with self.sessions(expire_on_commit=False) as db, db.begin():
+            return self.enqueue(db, provider, media_type, job_type, discovery_params,
+                                max_retries=max_retries)
+
+    @staticmethod
+    def enqueue(db, provider, media_type, job_type, discovery_params, *, max_retries=3, discovery_key=None):
+        """Flush a job inside the caller's scheduling or creation transaction."""
+        job = Job(discovery_key=discovery_key, provider=provider.strip(), media_type=MediaType(media_type),
                   job_type=job_type.strip(), max_retries=max_retries,
                   discovery_params={} if discovery_params is None else discovery_params)
-        with self.sessions(expire_on_commit=False) as db, db.begin():
-            db.add(job)
-            db.flush()
-            db.refresh(job)
-            return job
+        db.add(job)
+        db.flush()
+        return job
 
     def get(self, job_id: int) -> Job | None:
         with self.sessions() as db:
@@ -152,12 +157,13 @@ class IngestionJobService:
             return len(jobs)
 
     def update_progress(self, job: Job, *, cursor: dict, items_discovered: int,
-                        items_imported: int, items_skipped: int, db=None) -> Job:
+                        items_imported: int, items_skipped: int, db=None, reported_pages=None) -> Job:
         """Replace checkpoint and absolute, monotonically increasing totals together."""
         return self._change(
             job, "running", Job.items_discovered <= items_discovered,
             Job.items_imported <= items_imported, Job.items_skipped <= items_skipped,
             db=db, cursor=cursor, items_discovered=items_discovered,
+            reported_pages=reported_pages if reported_pages is not None else job.reported_pages,
             items_imported=items_imported, items_skipped=items_skipped,
         )
 

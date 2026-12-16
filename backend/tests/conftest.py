@@ -12,6 +12,9 @@ from sqlalchemy import Integer, JSON, MetaData, create_engine, event
 from sqlalchemy.orm import sessionmaker
 
 from app.models.ingestion_job import IngestionJob
+from app.models.ingestion_schedule import IngestionSchedule
+from app.services.ingestion_scheduler import IngestionScheduler
+from app.models.ingestion_backfill import BackfillPlan, BackfillPartition
 from app.services.ingestion_job_service import IngestionJobService
 
 
@@ -72,7 +75,23 @@ def service(request, tmp_path):
         connection.create_function("jsonb_typeof", 1, lambda x: "object" if x.startswith("{") else "other")
 
     table.create(engine)
+    plans = BackfillPlan.__table__.to_metadata(table.metadata)
+    plans.c.discovery_params.type = JSON()
+    plans.create(engine)
+    BackfillPartition.__table__.to_metadata(table.metadata).create(engine)
     try:
         yield IngestionJobService(sessionmaker(bind=engine, autoflush=False))
     finally:
         engine.dispose()
+
+
+@pytest.fixture
+def scheduler(service):
+    if service.sqlite:
+        metadata = MetaData()
+        IngestionJob.__table__.to_metadata(metadata)
+        table = IngestionSchedule.__table__.to_metadata(metadata)
+        table.c.id.type = Integer()
+        table.c.discovery_params.type = JSON()
+        table.create(service.sessions.kw["bind"])
+    return IngestionScheduler(service.sessions)

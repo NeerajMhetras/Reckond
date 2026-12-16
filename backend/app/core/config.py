@@ -1,4 +1,5 @@
 from pathlib import Path
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -16,6 +17,10 @@ class Settings(BaseSettings):
     VALKEY_URL: str = "redis://localhost:6379/0"
     REDIS_URL: str | None = None
     RECOMMENDATION_CACHE_TTL: int = 300
+
+    INGESTION_MAX_PENDING: int = Field(default=100, ge=0)
+    INGESTION_MAX_ACTIVE: int = Field(default=100, ge=0)
+    INGESTION_BACKFILL_BATCH: int = Field(default=20, ge=1)
 
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30

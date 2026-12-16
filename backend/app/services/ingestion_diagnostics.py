@@ -17,7 +17,7 @@ from app.models.media.series.cast import SeriesCast
 from app.models.media.series.crew import SeriesCrew
 from app.models.media.series.series import SeriesDetails
 from app.services.ingestion_errors import database_failure
-from app.services.ingestion_worker import InvalidJob, validate
+from app.services.providers.tmdb_discovery import InvalidJob, validate
 
 
 def _fields(items, media_type):
@@ -85,11 +85,11 @@ def check_types(sessions, media_type, items):
 
 
 async def diagnose(worker, job):
-    endpoint, pages = validate(job.provider, job.media_type, job.job_type, job.discovery_params)
-    page = job.cursor.get("page", 1)
-    if job.cursor.get("done") or type(page) is not int or not 1 <= page <= pages:
+    discovery = validate(job.provider, job.media_type, job.job_type, job.discovery_params)
+    page = discovery.resume(job.cursor)
+    if job.cursor.get("done") or page > discovery.last:
         raise InvalidJob("No valid uncommitted page")
-    count, _, items = await worker.fetch_page(job.media_type, endpoint, page)
+    count, _, items = await worker.fetch_page(job.media_type, discovery, page)
     print(f"Page {page}: {count} discovered, {len(items)} missing from catalog")
     findings = check_types(worker.jobs.sessions, job.media_type, items)
     for finding in findings:
