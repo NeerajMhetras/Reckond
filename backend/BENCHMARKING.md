@@ -138,9 +138,16 @@ then closes it at shutdown. Neither action is part of a service measurement.
   clears model references and runs the real constructors once. The first
   empty-model-cache times appear separately in first_build_ms. Builds are
   never warmups. Later rebuilds may use warm database or OS caches.
-* Content construction loads relationships via selectinload, creates feature
-  text and fits the existing TF-IDF vectorizer. Metadata, features and TF-IDF
-  are independent stages of the inclusive build. matrix.storage_bytes is
+* Content construction streams scalar projections with a 2,048-row fetch
+  buffer. content.metadata_load includes fetching and grouping names by
+  detail ID into title rows. content.features includes weighted repetition,
+  joining and lowercasing. content.tfidf still measures fit_transform. The
+  inclusive content.build also covers row indexing and temporary object
+  cleanup. No work moved outside that timer. Earlier reports used ORM
+  select-in loading and accessed nested attributes during text assembly.
+  PostgreSQL server-side fetches can shift work out of cursor execution
+  time. Compare metadata and total wall time alongside SQL counts.
+  matrix.storage_bytes is
   data.nbytes + indices.nbytes + indptr.nbytes of the actual CSR matrix.
   Sparsity is 1 − nnz / (rows × columns). No benchmark converts the matrix
   to dense form. Preference and similarity timings call the existing scorer,
