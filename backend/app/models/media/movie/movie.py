@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, ForeignKey
+from sqlalchemy import BigInteger, Column, Integer, ForeignKey
 from sqlalchemy.orm import relationship
 
 from app.database.database import Base
@@ -20,7 +20,7 @@ class MovieDetails(Base):
 
     budget = Column(Integer, nullable=True)
 
-    revenue = Column(Integer, nullable=True)
+    revenue = Column(BigInteger, nullable=True)
 
     entertainment = relationship(
         "Entertainment",

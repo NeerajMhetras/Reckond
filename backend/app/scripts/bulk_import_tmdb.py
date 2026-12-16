@@ -25,6 +25,17 @@ tmdb_retry = retry(
 )
 
 
+async def discover_page(client, api_key, media_type, endpoint, page):
+    response = await client.get(
+        f"{TMDB_BASE_URL}/{media_type}/{endpoint}",
+        params={"api_key": api_key, "page": page},
+    )
+    response.raise_for_status()
+    data = response.json()
+    ids = list(dict.fromkeys(str(item["id"]) for item in data["results"]))
+    return ids, data.get("total_pages", 500)
+
+
 @tmdb_retry
 async def get_tmdb_ids(
     client: httpx.AsyncClient,
@@ -35,12 +46,8 @@ async def get_tmdb_ids(
 ) -> list[str]:
     ids = []
     for page in range(1, pages + 1):
-        response = await client.get(
-            f"{TMDB_BASE_URL}/{media_type}/{endpoint}",
-            params={"api_key": api_key, "page": page},
-        )
-        response.raise_for_status()
-        ids.extend(str(item["id"]) for item in response.json().get("results", []))
+        page_ids, _ = await discover_page(client, api_key, media_type, endpoint, page)
+        ids.extend(page_ids)
         print(f"Collected {media_type} page {page}/{pages}")
     return list(dict.fromkeys(ids))
 
@@ -64,6 +71,7 @@ async def fetch_batch(
     provider: TMDBProvider,
     client: httpx.AsyncClient,
     concurrency: int,
+    *, strict: bool = False,
 ) -> list[dict]:
     semaphore = asyncio.Semaphore(concurrency)
     tasks = [
@@ -78,6 +86,13 @@ async def fetch_batch(
         )
         for external_id in external_ids
     ]
+    if strict:
+        try:
+            return await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     fetched = []
     for external_id, task in zip(external_ids, tasks):
         try:

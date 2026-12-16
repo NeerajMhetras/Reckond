@@ -21,6 +21,8 @@ class IngestionJob(Base):
     retry_count = sa.Column(sa.Integer, nullable=False, server_default="0")
     max_retries = sa.Column(sa.Integer, nullable=False, server_default="3")
     version = sa.Column(sa.BigInteger, nullable=False, server_default="0")
+    worker_id = sa.Column(sa.String(128))
+    lease_expires_at = sa.Column(sa.DateTime(timezone=True))
     error_message = sa.Column(sa.Text)
     created_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
     updated_at = sa.Column(sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
@@ -28,6 +30,7 @@ class IngestionJob(Base):
     completed_at = sa.Column(sa.DateTime(timezone=True))
 
     __table_args__ = (
+        sa.Index("ix_ingestion_jobs_lease", "status", "lease_expires_at"),
         sa.Index("ix_ingestion_jobs_queue", "status", "created_at", "id"),
         sa.CheckConstraint("btrim(provider) <> '' AND btrim(job_type) <> ''", name="ck_job_names"),
         sa.CheckConstraint("status IN ('pending','running','completed','failed')", name="ck_job_status"),

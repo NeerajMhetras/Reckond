@@ -342,6 +342,17 @@ class BulkMediaService:
         media_items: list[dict],
         media_type: MediaType,
     ) -> None:
+        self.insert_tmdb_batch(db, media_items, media_type)
+        db.commit()
+
+    def insert_tmdb_batch(
+        self, db: Session, media_items: list[dict], media_type: MediaType
+    ) -> set[str]:
+        """Caller owns the transaction. Return only identities this insert won."""
+        if media_type not in (MediaType.MOVIE, MediaType.SERIES):
+            raise ValueError("Expected TMDB movies or series")
+        if not media_items:
+            return set()
         source = "TMDB"
         entertainment_rows = [
             {
@@ -358,28 +369,21 @@ class BulkMediaService:
             for item in media_items
         ]
 
-        db.execute(
+        inserted = db.scalars(
             pg_insert(Entertainment)
             .values(entertainment_rows)
             .on_conflict_do_nothing(
                 index_elements=["external_source", "media_type", "external_id"]
             )
-        )
-
-        external_ids = [row["external_id"] for row in entertainment_rows]
-        entertainment_by_external_id = {
-            str(media.external_id): media
-            for media in db.execute(
-                select(Entertainment).where(
-                    Entertainment.external_source == source,
-                    Entertainment.media_type == media_type,
-                    Entertainment.external_id.in_(external_ids),
-                )
-            ).scalars()
-        }
-
-        if len(entertainment_by_external_id) != len(media_items):
-            raise RuntimeError("Could not resolve all inserted entertainment rows")
+            .returning(Entertainment)
+        ).all()
+        entertainment_by_external_id = {str(row.external_id): row for row in inserted}
+        if not inserted:
+            return set()
+        media_items = [
+            item for item in media_items
+            if str(item["external_id"]) in entertainment_by_external_id
+        ]
 
         if media_type == MediaType.MOVIE:
             detail_model = MovieDetails
@@ -508,7 +512,7 @@ class BulkMediaService:
         self._insert_rows(db, keyword_table, keyword_associations)
         self._insert_rows(db, cast_model, cast_rows)
         self._insert_rows(db, crew_model, crew_rows)
-        db.commit()
+        return set(entertainment_by_external_id)
 
     @staticmethod
     def _ensure_lookup_rows(
