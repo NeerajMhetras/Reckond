@@ -3,7 +3,7 @@ import json
 from collections import defaultdict
 from enum import Enum
 
-from sqlalchemy import text
+from sqlalchemy import inspect, text
 from sqlalchemy.exc import DataError
 
 from app.models.media.common.genre import Genre
@@ -62,8 +62,13 @@ def _probe(db, statement, table, fields):
         return []
     except DataError as exc:
         if len(fields) == 1:
-            external_id, name, _ = fields[0]
-            return [f"TMDB {external_id} {table.name}.{name}: {database_failure(exc)[0]}"]
+            external_id, name, value = fields[0]
+            reason, _ = database_failure(exc)
+            if isinstance(value, str):
+                columns = inspect(db.connection()).get_columns(table.name, schema=table.schema)
+                column = next(c for c in columns if c["name"] == name)
+                reason += f" ({len(value)} characters, installed type {column['type']})"
+            return [f"TMDB {external_id} {table.name}.{name}: {reason}"]
     mid = len(fields) // 2
     return (_probe(db, statement, table, fields[:mid])
             + _probe(db, statement, table, fields[mid:]))

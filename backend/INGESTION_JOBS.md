@@ -292,10 +292,42 @@ The command uses live TMDB requests for the current discovery page and
 missing detail records. It uses the existing pre-fetch filter. After the
 network calls, a read-only transaction uses PostgreSQL composite types
 to check normalized fields. Failed checks are isolated with savepoints.
-Output identifies the public TMDB ID, table, column and SQLSTATE. No claim,
+Output identifies the public TMDB ID, table, column and SQLSTATE. For rejected strings it also reports
+the character count and installed column type. No claim,
 recovery, catalog write or job update occurs. Exit codes are 0 for no
 type mismatch, 1 for findings and 2 for a diagnostic error.
 
 This checks input type conversion only. It cannot reproduce changed TMDB
 rankings, historical payloads, triggers or constraints across records.
 An empty result does not establish that retrying the job is safe.
+
+## Movie and series cast descriptions
+
+The migration chain is `e17c1c0a9ea6` → `71c9276fb4be` → `33dbde472556`.
+Revision `71c9276fb4be` widens only `movie_cast.character`. Its successor
+`33dbde472556` widens only `series_cast.character`. Both columns are nullable
+PostgreSQL `TEXT` after both revisions. Ingestion preserves multiple roles,
+empty strings and SQL NULL.
+
+For a database already at the movie revision, preview the series change
+with `alembic upgrade 71c9276fb4be:33dbde472556 --sql` from the backend
+directory. After approval, run `alembic upgrade 33dbde472556`. A fresh
+database can use the same upgrade command to run the full chain.
+Verify with `alembic current` and `alembic check`. Use
+`python -m app.scripts.ingestion diagnose JOB_ID` to check the next
+uncommitted page. Schema changes do not requeue jobs.
+
+Before considering a downgrade, check the affected table for each step.
+
+```sql
+SELECT 'movie_cast' AS source, count(*) AS oversized
+FROM movie_cast WHERE char_length(character) > 255
+UNION ALL
+SELECT 'series_cast', count(*)
+FROM series_cast WHERE char_length(character) > 255;
+```
+
+Downgrading to `71c9276fb4be` checks only series credits and leaves movie
+credits as TEXT. The next step back to `e17c1c0a9ea6` checks movie credits.
+Each step rejects values longer than 255 characters, including trailing
+spaces, before narrowing its column to `VARCHAR(255)`.

@@ -1,7 +1,7 @@
 from sqlalchemy import (
     Column,
     Integer,
-    String,
+    Text,
     ForeignKey
 )
 
@@ -38,7 +38,7 @@ class MovieCast(Base):
     )
 
     character = Column(
-        String(255),
+        Text,
         nullable=True
     )
 
