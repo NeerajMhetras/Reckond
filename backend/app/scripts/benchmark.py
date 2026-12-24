@@ -37,6 +37,11 @@ def main(argv=None):
     bench.add_argument("--http-local-dev", type=int, metavar="PORT",
                        help="Opt in to authenticated HTTP on a local nonproduction server only")
     bench.add_argument("--output", type=Path)
+    validation = commands.add_parser("validate", help="Disposable end-to-end workload")
+    mode = validation.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--smoke", action="store_true", help="Tiny synthetic fixture, accelerated timers")
+    mode.add_argument("--reference", action="store_true", help="Read-only copy of configured PostgreSQL inputs")
+    validation.add_argument("--output", type=Path, required=True)
     diff = commands.add_parser("compare")
     diff.add_argument("before", type=Path)
     diff.add_argument("after", type=Path)
@@ -50,6 +55,16 @@ def main(argv=None):
         if config.http_local_dev and not os.environ.get("RECKOND_BENCHMARK_TOKEN"):
             parser.error("Set RECKOND_BENCHMARK_TOKEN for HTTP benchmarking")
     try:
+        if args.command == "validate":
+            from app.benchmarks.validation import validate
+            if args.output.exists():
+                parser.error("Choose a new report path")
+            report = validate(args.reference)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            with args.output.open("x") as output:
+                json.dump(report, output, allow_nan=False, indent=2)
+            print("Report", args.output)
+            return int(bool(report["violations"]))
         if args.command == "compare":
             data = compare(json.loads(args.before.read_text()), json.loads(args.after.read_text()))
             print("Catalog sizes", *data["catalog_sizes"])

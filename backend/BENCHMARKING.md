@@ -1,10 +1,237 @@
 # Reckond recommendation benchmarks
 
-This CLI lives in `app/scripts/benchmark.py`. It runs in its own process and
-never registers a startup hook, starts ingestion, constructs FastAPI or calls a
-media provider. The default run measures the configured catalog with
-PostgreSQL read-only transactions. No migrations, seeding or cache writes are
-required. Run against development data only. The suite does not start a server.
+The standalone CLI lives in `app/scripts/benchmark.py`. The original
+`run` command reads development data and can optionally probe a local API
+or cache. The integration command owns separate disposable services.
+
+## Phase 6.6 measured results
+
+**9 of 11 performance targets passed. Both local benchmarks reported zero
+correctness violations. Full correctness acceptance remains pending local
+regression evidence.** The original reports are in
+`benchmark-results/phase66-20261224T172654Z/`. The smoke report recorded 92
+HTTP observations with zero errors, eight confirmed direct Redis hits and
+eight shared hits across two workers. Both workers published ratings
+generation 19. Smoke used accelerated timers and 32 titles. All 11 smoke performance
+checks were intentionally unscored.
+
+The reference report recorded 1,024 HTTP observations with zero errors and
+10,087 initial titles. The uncached hybrid service pass used 100 observations,
+a user with 50 ratings and ten results. The collaborative dataset contained
+only 865 ratings from 24 users on 352 items. Eight accounts exercised HTTP.
+These measurements cannot establish performance at higher ratings density.
+
+| Reference measure | Observed | Original target | Result |
+|---|---:|---:|---|
+| Warm computation p50 | 128.30 ms | ≤167.35 ms | Pass |
+| Warm computation p95 | 198.88 ms | ≤250 ms | Pass |
+| Warm computation p99 | 211.63 ms | ≤350 ms | Pass |
+| Content construction median | 5.95 s | ≤8 s | Pass |
+| Direct Redis hit p95, including validated decode | 11.96 ms | ≤5 ms | **Fail** |
+| Initial RSS after model readiness | 351.88 MiB | ≤500 MiB | Pass |
+| Peak process RSS | 566.88 MiB | ≤650 MiB | Pass |
+| Lightweight GET / p95 during fit and traffic | 116.43 ms | ≤100 ms | **Fail** |
+| Isolated collaborative refresh p95 | 6.40 s | ≤10 s | Pass |
+| Isolated content refresh p95 | 19.96 s | ≤30 s | Pass |
+| Sustained ingestion, first covering publication | 70.60 s | ≈90 s | Pass |
+
+The three refresh targets are provisional. The warm computation budget applies
+to service execution alone. HTTP timings also include authentication, snapshot
+access, cache handling, response serialization and transport.
+
+**Proposed Phase 10 technical debt.** Direct Redis hit p95 exceeded budget by
+6.96 ms over 100 confirmed hits. The lightweight endpoint exceeded its p95
+budget by 16.43 ms across 100 confirmed overlaps. Both targets remain failed.
+The run does not isolate the cause of either miss.
+
+### Reference HTTP results
+
+All rows had zero HTTP errors. Latencies include the complete request.
+The overlap label measures concurrent work on the lightweight route.
+
+| HTTP scenario | p50 ms | p95 ms | p99 ms | Requests/s | Observed outcomes |
+|---|---:|---:|---:|---:|---|
+| Initial prime | 132.69 | 234.53 | 270.30 | 6.69 | 8 `miss` |
+| Same user, concurrency 1 | 20.48 | 34.92 | 47.86 | 43.54 | 100 `hit` |
+| Same user, concurrency 4 | 99.18 | 181.50 | 202.07 | 36.63 | 100 `hit` |
+| Same user, concurrency 8 | 235.58 | 328.33 | 373.36 | 33.20 | 100 `hit` |
+| Eight users, concurrency 8 | 107.30 | 178.77 | 192.83 | 70.45 | 100 `hit` |
+| Redis offline | 378.77 | 495.07 | 545.66 | 10.28 | 100 `read_failure` |
+| Recovery prime | 145.09 | 148.73 | 149.46 | 7.34 | 8 `miss` |
+| Redis restored | 55.78 | 106.62 | 155.19 | 66.41 | 100 `hit` |
+| GET / during fit and traffic | 29.14 | 116.43 | 182.71 | 22.71 | 100 `overlap` |
+| Model replacement | 636.67 | 841.80 | 909.67 | 12.56 | 100 `bypass` |
+| Paced mixed writes | 290.00 | 381.67 | 534.25 | 1.51 | 97 `bypass`, 3 `miss` |
+| Shared cache prime | 153.00 | 195.23 | 198.53 | 6.46 | 8 `miss` |
+| Two workers, concurrency 8 | 71.68 | 198.65 | 250.54 | 91.43 | 100 `hit` |
+
+Same-user throughput on one worker fell from 43.54 to 33.20 requests/s
+as concurrency rose from 1 to 8 despite 100 confirmed hits at each level.
+HTTP p95 rose from 34.92 to 328.33 ms. Two workers served 91.43 requests/s
+with 100 hits in the multi-account routing scenario. The comparable
+single-worker multi-user run served 70.45 requests/s. During gated
+replacement all 100 requests bypassed cache and p95 reached 841.80 ms.
+The intentional pause limits extrapolation to routine refreshes. Mixed-write
+throughput includes pacing. Redis read failures during the induced outage
+still returned successful HTTP responses.
+
+### Freshness, replacement and resource evidence
+
+Five isolated rating commits, three isolated content commits and one
+ten-commit rating burst each produced a bypass followed by a miss after
+publication. The burst reached ratings generation 17 in 4.79 s from its last
+commit. The isolated p95 values estimate degraded windows from commit to
+publication. These small samples and one sustained run give provisional
+results, with little evidence about rare delays.
+
+During a deliberately paused build the first worker published content
+generation 6 while the desired generation was 7, then published 7. Over 35 pages of 20 titles
+and 35 rating changes, content advanced from 7 to 42 and ratings from 17
+to 52. Writes spanned 69.11 s. The first covering content version, 39,
+appeared after 70.60 s (4.03 s polling, 60.00 s batching, 6.57 s build).
+Full convergence to 42 followed 16.26 s after the last page. The second
+worker initialized at content 42 and ratings 52. Both reached ratings 53
+after the final mutation in 5.64 s and 3.25 s respectively.
+
+Both reports show at most one active and one outstanding build per kind
+per worker. All tracked activity, including checked-out connections, returned
+to zero and no retired model remained reachable through the tracked weak
+references at the idle check. Reference connection peaks were 9 and 7.
+The first worker reached 526.45 MiB RSS while old and candidate models
+coexisted, peaked at 566.88 MiB overall and ended at 504.67 MiB. The sampled
+two-worker load peak was 863.16 MiB RSS and 785.98 MiB PSS. Whole-process
+samples about 50 ms apart can miss short spikes. RSS can double-count shared
+pages. The overlap reading includes other allocations, and elevated final
+RSS leaves long-run memory behavior unresolved.
+
+### Regression evidence
+
+The available full regression log is from the restricted sandbox. It recorded
+189 passes, 11 failures, 52 setup errors and 3 skips. All 63 unsuccessful
+cases reported PostgreSQL socket binding denials. The rerun excluding them
+had 189 passes and 3 skips. The local pytest cache provides no complete
+pass or skip summary. A local suite result covering the real-service race,
+account reuse, epoch rotation and shutdown tests is still required for sign-off.
+
+### Original report checksums
+
+SHA-256 values for the preserved files in `benchmark-results/phase66-20261224T172654Z/` follow.
+
+```text
+bd58122ae3d4cc87bc72817ae8a47ae7dc6b7b00412172b92cdfb714fa6497ab  smoke.json
+1f01bda0dd1a12066a6f4c94707d9a4a576237b347a5a7b07945bab855a43166  reference.json
+```
+
+## Phase 6.6 local validation
+
+The existing `run` and `compare` commands retain their Phase 5 boundaries.
+Use `validate` for the isolated write, failure and concurrency scenarios.
+Run as a non-root user with PostgreSQL server tools, redis-server or
+valkey-server, the backend development environment and a configured backend
+`.env`. Allow local Unix sockets. Set a private TMPDIR on a volume with room
+for a PostgreSQL copy, its WAL and the largest table export. A short private
+directory under /tmp holds socket names and worker diagnostics.
+
+From the repository root, run the following commands in one shell.
+
+```bash
+cd backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+unset PGHOSTADDR PGSERVICE
+command -v initdb pg_ctl createdb postgres
+command -v redis-server || command -v valkey-server
+python -m pytest -q -rs tests/test_recommendation_integration.py tests/test_benchmark_validation.py tests/test_benchmark.py
+python -m pytest -q -rs tests
+out="benchmark-results/phase66-$(date -u +%Y%m%dT%H%M%SZ)"
+python -m app.scripts.benchmark validate --smoke --output "$out/smoke.json"
+```
+
+Check that all three integration cases ran. A skipped service test leaves
+its acceptance checks pending. Smoke uses four synthetic accounts, 32
+titles, eight requests per main scenario and accelerated polling and
+debounce. Its timing targets always remain pending.
+
+For the reference run, configure DATABASE_URL for the **development**
+10,087-title source, preferably with a SELECT-only account. Use the same
+schema as b642df19a702 and at least two users with ratings. No API or Redis
+service needs to be running. The following command performs the copy itself.
+
+```bash
+python -m app.scripts.benchmark validate --reference --output "$out/reference.json"
+python - "$out/reference.json" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(r["service"]["catalog"]["entertainment"], r["users"], r["violations"])
+for key, row in r["targets"].items():
+    print(key, row)
+for key, row in r["http"].items():
+    print(key, row["ms"], row["successful_rps"], row["errors"], row["outcomes"])
+print(r["freshness"])
+PY
+```
+
+Only the reference input reader uses the configured engine. It checks
+PostgreSQL read-only mode inside one repeatable-read snapshot, copies
+allowlisted media projections, ratings and logs, and substitutes synthetic
+users retaining numeric IDs. Protect temporary storage as private data.
+The harness initializes a new socket-only cluster and applies Alembic there.
+It generates a signing secret for that run and signs access claims with
+the private account revisions. It starts a private socket-only Redis or
+Valkey without persistence. Only this process is stopped for outage tests.
+ExitStack tears down services and temporary files on normal exit or exceptions.
+Force-killing the driver can strand processes. Avoid abrupt termination.
+Output files are exclusive. Each run needs a new filename.
+
+### Reading integration-1 JSON
+
+* `service` uses the existing uncached builder, warm, SQL, retrieval and
+  response serialization passes with the account that has the most ratings,
+  two warmups, three builds and 100 measured iterations. Compare
+  `metrics_ms.service.warm` with the computation budget. Direct `redis.hit`
+  times GET plus validated v2 decode of the primed identity.
+* `http` records complete HTTP over Unix sockets with connection reuse.
+  It includes single-account concurrency 1/4/8, multiple accounts, outage,
+  recovery, replacement, mixed writes and round-robin routing to two
+  independent Uvicorn workers. Each main scenario targets 100 observations.
+  Inspect counts, successful requests/s, errors, p50/p95/p99 and
+  `by_outcome_ms`. Only a 200 with the actual hit header counts as an HTTP
+  hit. A read failure can accompany a successful response. Mixed writes
+  use waves of eight requests spaced 5.5 seconds apart across ingestion,
+  so their throughput includes deliberate idle time. The lightweight GET /
+  target uses only requests entering while a content fit and another HTTP
+  request are active. Check the overlap sample size before interpreting it.
+* `freshness` uses a shared host monotonic clock. Five isolated ratings,
+  a ten-commit burst, three isolated catalog pages, a gated build with a
+  second commit after input collection, 35 pages of 20 titles about two
+  seconds apart with a rating change per page, and a final two-process
+  refresh exercise the default timers. Commit timestamps follow transaction
+  return. Publication uses coordinator completion, including validation.
+  `poll_s` and `observed_to_start_s` split observation from scheduling
+  (including any busy time). Null means no matching poll before build start.
+  The isolated degraded window estimates commit to publication when a
+  bypass and subsequent miss were observed. Recovery confirmation includes
+  sampling and HTTP time. Gated durations include the deliberate pause.
+  Sustained first measures time to the first covering intermediate version.
+  Last measures final convergence from the last page. Small refresh samples
+  provide provisional evidence only.
+* `workers` includes JWT decode, generation query, pool acquisition, scoring
+  and builder timings in ms. These measurements overlap. Avoid adding
+  percentiles. Peaks count concurrent HTTP requests, pool checkouts and
+  builds, including separate counts of submitted work awaiting completion. Linux RSS and PSS are sampled roughly every 50 ms in MiB and
+  immediately before publication while both models exist. Overlap is whole
+  process memory. Initial means both models ready. Inspect replacement
+  checkpoints, retired weak references, final idle counts and aggregate
+  worker memory. Sampling can miss transient peaks. Worker instrumentation,
+  file I/O and the co-located driver add overhead. The harness excludes
+  proxy, TLS and external network costs.
+* Review `violations` even when latency meets budget. Nonempty violations
+  give a nonzero exit. Setup, convergence or resource-drain failures can
+  abort before a report exists. `targets` separates performance misses from
+  correctness. The reference comparison requires a hybrid path and roughly
+  10K titles (9K–11K). Check counts and repeat only an affected scenario
+  before drawing conclusions from a small sample. Keep historical files.
 
 ## Phase 5 outcome
 
@@ -12,7 +239,7 @@ Reckond met its overall catalog scaling and recommendation performance
 objectives at **10,087 titles**. The median uncached service call took
 **152.13 ms**, missing the 150 ms target by **2.13 ms (1.42%)**. The team
 accepted that small overrun to avoid premature optimization. Both tail
-latencies met their targets. **Redis hit latency at 10K remains unverified.**
+latencies met their targets. Phase 5 left Redis latency unmeasured. Phase 6.6 measured it above.
 The final run disabled cache and HTTP probes.
 
 ### Acceptance review
@@ -258,9 +485,12 @@ page with compatible models first if a populated key is desired.
 
 HTTP is disabled by default. Use only a dedicated nonproduction FastAPI
 instance already listening on IPv4 loopback. Never point the port at a
-production service or a forwarding tunnel. Use an existing development access
-token belonging to the same user as the service run. The benchmark neither
-generates tokens nor verifies that the token and selected ID match.
+production service or a forwarding tunnel. Sign in again with the development account that matches USER_ID. POST
+/auth/login accepts the email in the username form field and the password.
+Use its access_token with the signed sub, account_revision UUID and access
+type. A legacy subject-only JWT or a token predating account recreation
+will fail. The standalone run command cannot verify your chosen account
+matches the service benchmark. Paste the token only at the hidden prompt.
 
 ```bash
 (

@@ -1,5 +1,131 @@
 # Reckond recommendation infrastructure
 
+## Phase 6.6 — end-to-end validation
+
+**9 of 11 performance targets passed. Both local benchmarks reported zero
+correctness violations. Full correctness acceptance remains pending local
+regression evidence.** The original reports are in
+`benchmark-results/phase66-20261224T172654Z/`. The smoke report recorded 92
+HTTP observations with zero errors, eight confirmed direct Redis hits and
+eight shared hits across two workers. Both workers published ratings
+generation 19. Smoke used accelerated timers and 32 titles. All 11 smoke performance
+checks were intentionally unscored.
+
+The reference report recorded 1,024 HTTP observations with zero errors and
+10,087 initial titles. The uncached hybrid service pass used 100 observations,
+a user with 50 ratings and ten results. The collaborative dataset contained
+only 865 ratings from 24 users on 352 items. Eight accounts exercised HTTP.
+These measurements cannot establish performance at higher ratings density.
+
+| Reference measure | Observed | Original target | Result |
+|---|---:|---:|---|
+| Warm computation p50 | 128.30 ms | ≤167.35 ms | Pass |
+| Warm computation p95 | 198.88 ms | ≤250 ms | Pass |
+| Warm computation p99 | 211.63 ms | ≤350 ms | Pass |
+| Content construction median | 5.95 s | ≤8 s | Pass |
+| Direct Redis hit p95, including validated decode | 11.96 ms | ≤5 ms | **Fail** |
+| Initial RSS after model readiness | 351.88 MiB | ≤500 MiB | Pass |
+| Peak process RSS | 566.88 MiB | ≤650 MiB | Pass |
+| Lightweight GET / p95 during fit and traffic | 116.43 ms | ≤100 ms | **Fail** |
+| Isolated collaborative refresh p95 | 6.40 s | ≤10 s | Pass |
+| Isolated content refresh p95 | 19.96 s | ≤30 s | Pass |
+| Sustained ingestion, first covering publication | 70.60 s | ≈90 s | Pass |
+
+The three refresh targets are provisional. The warm computation budget applies
+to service execution alone. HTTP timings also include authentication, snapshot
+access, cache handling, response serialization and transport.
+
+**Proposed Phase 10 technical debt.** Direct Redis hit p95 exceeded budget by
+6.96 ms over 100 confirmed hits. The lightweight endpoint exceeded its p95
+budget by 16.43 ms across 100 confirmed overlaps. Both targets remain failed.
+The run does not isolate the cause of either miss.
+
+### HTTP behavior
+
+See the [full scenario table](BENCHMARKING.md#reference-http-results) for
+latency percentiles, throughput and observed outcomes. Each of the three
+priming passes had eight misses. The outage yielded 100 read failures,
+recovery yielded 100 hits and paced writes produced 97 bypasses and 3 misses.
+
+Same-user throughput on one worker fell from 43.54 to 33.20 requests/s
+as concurrency rose from 1 to 8 despite 100 confirmed hits at each level.
+HTTP p95 rose from 34.92 to 328.33 ms. Two workers served 91.43 requests/s
+with 100 hits in the multi-account routing scenario. The comparable
+single-worker multi-user run served 70.45 requests/s. During gated
+replacement all 100 requests bypassed cache and p95 reached 841.80 ms.
+The intentional pause limits extrapolation to routine refreshes. Mixed-write
+throughput includes pacing. Redis read failures during the induced outage
+still returned successful HTTP responses.
+
+### Freshness, replacement and resource evidence
+
+Five isolated rating commits, three isolated content commits and one
+ten-commit rating burst each produced a bypass followed by a miss after
+publication. The burst reached ratings generation 17 in 4.79 s from its last
+commit. The isolated p95 values estimate degraded windows from commit to
+publication. These small samples and one sustained run give provisional
+results, with little evidence about rare delays.
+
+During a deliberately paused build the first worker published content
+generation 6 while the desired generation was 7, then published 7. Over 35 pages of 20 titles
+and 35 rating changes, content advanced from 7 to 42 and ratings from 17
+to 52. Writes spanned 69.11 s. The first covering content version, 39,
+appeared after 70.60 s (4.03 s polling, 60.00 s batching, 6.57 s build).
+Full convergence to 42 followed 16.26 s after the last page. The second
+worker initialized at content 42 and ratings 52. Both reached ratings 53
+after the final mutation in 5.64 s and 3.25 s respectively.
+
+Both reports show at most one active and one outstanding build per kind
+per worker. All tracked activity, including checked-out connections, returned
+to zero and no retired model remained reachable through the tracked weak
+references at the idle check. Reference connection peaks were 9 and 7.
+The first worker reached 526.45 MiB RSS while old and candidate models
+coexisted, peaked at 566.88 MiB overall and ended at 504.67 MiB. The sampled
+two-worker load peak was 863.16 MiB RSS and 785.98 MiB PSS. Whole-process
+samples about 50 ms apart can miss short spikes. RSS can double-count shared
+pages. The overlap reading includes other allocations, and elevated final
+RSS leaves long-run memory behavior unresolved.
+
+### Regression evidence
+
+The available full regression log is from the restricted sandbox. It recorded
+189 passes, 11 failures, 52 setup errors and 3 skips. All 63 unsuccessful
+cases reported PostgreSQL socket binding denials. The rerun excluding them
+had 189 passes and 3 skips. The local pytest cache provides no complete
+pass or skip summary. A local suite result covering the real-service race,
+account reuse, epoch rotation and shutdown tests is still required for sign-off.
+
+### Cross-component checks
+
+The private Uvicorn workers have separate interpreters, lifespan managers,
+pools and refresh loops. They share only the disposable database and cache
+as application services. The test driver uses Unix sockets, a private
+directory for barriers and atomic status snapshots, and signed
+revision-bound access tokens. No application diagnostics route is added.
+
+The mutation case uses the rating and log routes, production ingestion page
+commit with synthetic provider data, a metadata edit during fitting, cache
+restart, epoch rotation, account replacement and shutdown after the
+publication fence. The two-worker case pauses a request after its old cache
+miss. A rating commits and the current worker populates a new identity.
+The stale worker must bypass that entry. It catches up while its old reader
+still holds the retired model. The old reader then returns a distinguishable
+result containing the newly rated item. Both processes must still hit the
+new response excluding that item, including after one worker restarts.
+
+A committed mutation changes cache eligibility for new snapshots immediately.
+Rated users can receive degraded popularity until both models match.
+Publication of an intermediate build can reduce lag while requests still
+bypass. Check the final covering version as well as the first publication.
+The two-process workload uses explicit routing on one host. It cannot
+establish behavior behind a production load balancer, eliminate duplicate
+cold misses or prove absence of slow leaks beyond this bounded run.
+
+No production defect was demonstrated in the executable subset. Investigate
+any local failure against its specific outcome, generation timeline and
+resource data before proposing a change. Historical Phase 6.2 performance
+exceptions remain accepted Phase 10 debt.
+
 ## Phase 6.5 — generation-aware recommendation caching
 
 **Deployment change.** Deploy the authentication and recommendation code
