@@ -1,92 +1,47 @@
-import time
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from scipy.sparse import csr_matrix
 from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-from sqlalchemy.orm import Session
-
-from app.recommendation.content_metadata import load_media_for_features
+from app.recommendation.feature_builder import FeatureValues
 
 
-@dataclass
+@dataclass(frozen=True)
 class ContentModel:
-    media_ids: list[int]
-    media_id_to_index: dict[int, int]
+    media_ids: tuple[int, ...]
+    media_id_to_index: Mapping[int, int]
     vectorizer: TfidfVectorizer
     tfidf_matrix: csr_matrix
 
 
-_content_model: ContentModel | None = None
-
-
-def build_content_model(db: Session, *, _mark=None) -> ContentModel:
-    start = time.perf_counter()
-    media_list = load_media_for_features(db)
-    if _mark:
-        _mark("metadata_load")
-
-    print(
-        f"Loaded {len(media_list)} media in "
-        f"{time.perf_counter() - start:.2f}s",
-        flush=True
-    )
-    start = time.perf_counter()
-
+def build_content_model(media_list: Iterable[FeatureValues], *, _mark=None) -> ContentModel:
+    """Fit detached features. No I/O or publication."""
     if _mark:
         _mark()
-    feature_texts = [media.text() for media in media_list]
+    ids, feature_texts = [], []
+    for media in media_list:
+        ids.append(media.id)
+        feature_texts.append(media.text())
     if _mark:
         _mark("features")
-    print(
-        f"Built {len(feature_texts)} feature texts in "
-        f"{time.perf_counter() - start:.2f}s",
-        flush=True
-    )
-
-    media_ids = [media.id for media in media_list]
-    del media_list
-
-    vectorizer = TfidfVectorizer(
-        stop_words="english"
-    )
-
+    media_ids = tuple(ids)
+    del ids, media_list
+    vectorizer = TfidfVectorizer(stop_words="english")
     if _mark:
         _mark()
     tfidf_matrix = vectorizer.fit_transform(feature_texts)
     if _mark:
         _mark("tfidf")
     del feature_texts
-
-    media_id_to_index = {
-        media_id: index
-        for index, media_id in enumerate(media_ids)
-    }
-
+    for buffer in (tfidf_matrix.data, tfidf_matrix.indices, tfidf_matrix.indptr):
+        buffer.flags.writeable = False
     return ContentModel(
-        media_ids=media_ids,
-        media_id_to_index=media_id_to_index,
-        vectorizer=vectorizer,
-        tfidf_matrix=tfidf_matrix,
+        media_ids, MappingProxyType({mid: i for i, mid in enumerate(media_ids)}),
+        vectorizer, tfidf_matrix,
     )
-
-def get_content_model(db: Session) -> ContentModel:
-    global _content_model
-
-    if _content_model is None:
-        print("Building Content model...", flush=True)
-
-        start = time.perf_counter()
-
-        _content_model = build_content_model(db)
-
-        print(
-            f"Content model built in "
-            f"{time.perf_counter() - start:.2f}s",
-            flush=True
-        )
-    return _content_model
-
 
 
 def build_user_preference_vector(
@@ -131,9 +86,6 @@ def build_user_preference_vector(
         preference_vector = preference_vector / total_weight
 
     return preference_vector
-
-
-from sklearn.metrics.pairwise import cosine_similarity
 
 
 def get_content_scores(

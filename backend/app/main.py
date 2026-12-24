@@ -25,13 +25,21 @@ from app.models.interactions.rating import Rating
 from app.models.interactions.review import Review
 from app.core.redis import check_redis, close_redis
 from app.core.config import settings
+from app.database.database import engine
+from app.recommendation.lifecycle import ModelManager
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     check_redis()
-    yield
-    close_redis()
+    models = ModelManager(engine)
+    _app.state.recommendation_models = models
+    try:
+        models.initialize()
+        yield
+    finally:
+        models.shutdown()
+        close_redis()
 
 
 app = FastAPI(

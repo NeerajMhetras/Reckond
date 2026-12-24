@@ -1,7 +1,144 @@
-# Reckond Phase 6.2 — persistent recommendation change tracking
+# Reckond recommendation infrastructure
 
-PostgreSQL records changes to recommendation inputs at commit. This phase
-leaves recommendation serving, cache keys, TTLs, model lifecycle, ranking,
+## Phase 6.3 — process-local model lifecycle
+
+The FastAPI lifespan creates one `ModelManager(engine)` per application
+instance, calls `initialize()` synchronously before accepting requests and
+calls `shutdown()` on exit. This replaces the two lazy module globals in
+the active engines. Startup attempts content and collaborative construction
+independently. A failed build records an exception class without keeping
+the exception, traceback, database parameters or model inputs alive.
+Initialization can serve in degraded mode if an initial build fails.
+A functioning database and valid generation tracking are still required.
+The implementation uses the existing Phase 6.2 schema at `b642df19a702`.
+
+### Ownership and input consistency
+
+| Slot | Version | Detached inputs | Construction |
+|---|---|---|---|
+| content | epoch, content_generation | ID-ordered FeatureValues and existing batched metadata queries | Weighted text and sparse English-stop-word TF-IDF |
+| collaborative | epoch, ratings_generation | Scalar user, entertainment and rating rows | Existing per-user averages, centered item vectors, norms and candidate index |
+
+Each `build_candidate(engine, kind)` opens its own SQLAlchemy session.
+PostgreSQL runs SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY
+before the first SELECT. The generation read pins the snapshot used by
+every projection. Both loaders materialize their results. The transaction
+ends and the connection returns to the pool before text assembly, fitting
+or vector construction. No ORM objects, lazy relationships, sessions or
+database cursors enter published state. SQLite tests seed versions
+explicitly and do not establish PostgreSQL isolation.
+
+The frozen candidate pairs its payload with the input version. An empty
+catalog, empty vocabulary or zero rating rows produces a versioned empty
+slot. This is a successful observation of empty inputs. Other construction
+errors leave the previous publication intact. A catalog-only change does
+not require rebuilding either model. Account revisions and user preference
+generations remain separate from the global model versions.
+
+### Synchronization and publication
+
+- `manager.build("content")` and `manager.build("collaborative")` run on
+  the calling thread. Each slot admits one active build. A busy request
+  returns false immediately. The other slot can build independently.
+  There is no queue or implicit retry. `status(kind)` returns a frozen
+  record with running flag, outcome, error class and last validation
+  version when available.
+- `publish(candidate)` reads the database again in a fresh transaction
+  outside the lock. This validates the epoch and bounds the version.
+  It never relabels the inputs. For example, version 11 can replace 10
+  while the database is at 12. The observed version is 12 and the
+  published version stays 11. A later caller can compare the captured
+  state to a fresh global snapshot using `state.freshness(kind, snapshot)`.
+- Reject an obsolete epoch, future generation or non-advancing same-epoch
+  candidate. The first accepted candidate of a new epoch drops both old
+  slots atomically. A delayed validation cannot undo another thread's
+  epoch switch. No ordering is inferred between UUIDs. Database commits
+  can still occur after validation, so scoring checks versions again.
+- The lock protects admission, status, reference capture and replacement.
+  Database access, CPU work and scoring run outside it. `capture()` returns
+  one immutable state reference. A worker replacing one slot preserves the
+  other slot's latest publication. Existing readers keep their references.
+  Shutdown clears the manager and rejects late publications. It does not
+  cancel work or invalidate objects held by readers. Use a new manager
+  for a new lifespan.
+- IDs are tuples, lookup maps are read-only proxies, item sets are frozen
+  and CSR buffers are marked non-writable. The fitted scikit-learn and
+  SciPy objects remain internal read-only resources by contract. Never
+  refit them or change their attributes in place.
+
+### Request behavior and limitations
+
+On a v1 cache miss the route passes one captured state to
+`recommend_for_user(..., state=state)`. A single outer-joined SELECT reads
+the user's rating projection and global generation snapshot together,
+including users with no ratings. This avoids an extra query and keeps
+ratings consistent with the version check. The existing log, metadata and
+popularity queries retain the caller's isolation. Under READ COMMITTED
+they can see later commits. This is not a transaction-wide response snapshot.
+
+| Inputs at the request snapshot | Action | Internal fallback reason |
+|---|---|---|
+| User has no ratings | Existing popularity path, possibly empty | cold_start |
+| Rated user, either slot missing, empty, stale, ahead or from another epoch | Skip both scorers and use popularity | degraded |
+| Both versions match, no candidates | Existing popularity path | no_candidates |
+| Both versions match and candidates exist | Original filtering, normalization, 70/30 combination, sorting, limits and batched serialization | None |
+
+`observe=callback` receives a frozen RecommendationInfo with request
+generations, both model versions, individual freshness labels and reason.
+HTTP responses keep the existing schema. A failed rebuild can still serve
+a previous model when its exact version matches. Missing or corrupt global
+tracking state raises an error instead of inventing a version.
+
+**Operational trade-off.** A single ratings or feature generation advance
+can move all rated cache misses to popularity until the affected slot is
+explicitly rebuilt or the process restarts. This phase provides no automatic
+refresh, polling, debounce or background execution. Phase 6.4 owns refresh
+orchestration. The unchanged `recommendations:v1:user:{id}` cache can serve
+previous responses before any lifecycle check and can cache degraded
+responses for the existing TTL. It offers no generation-aware consistency.
+Cache identity and invalidation remain Phase 6.5 work.
+
+Startup now pays both builds per process. Replacement can temporarily hold
+old and new models plus detached inputs, feature strings and fitting
+scratch space. Slow readers may retain multiple generations. Independent
+builds can overlap. Budget for both slots and multiply by the number of
+server processes. Sparse storage and batched retrieval are preserved.
+Long input reads can retain database snapshots until projection completes.
+No shared artifacts, distributed synchronization or new dependencies.
+
+### Phase 6.3 validation
+
+Use the configured backend environment and PostgreSQL binaries as a
+non-root user. The tests use disposable clusters. No live upgrade is needed.
+
+```bash
+cd /home/neeraj/Storage/Unified_entertainment_platform/backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+python -m pytest -q tests/test_model_lifecycle.py tests/test_content_projection.py \
+  tests/test_recommendation_retrieval.py tests/test_benchmark.py
+python -m pytest -q tests
+```
+
+The PostgreSQL interleaving tests commit independent writes between
+generation capture and projection for each slot, check read-only and
+isolation settings and verify both the old inputs and the next build.
+The sandbox denied socket binding. The 52 socket-independent focused cases
+passed. The 208-test run reported 150 passes, 8 failures and 50 setup
+errors. All 58 unsuccessful cases hit the socket restriction. This run
+used a process-only 10 ms selector polling cap because the normal run
+stalled in an unrelated asyncio ingestion test. PostgreSQL single-user
+mode verified the generated request SQL and the read-only REPEATABLE READ
+settings independently. An additional comparison of complete responses to revision
+`bb28532` matched for five fixture users at limits 1, 2 and 10.
+See [benchmark methodology](BENCHMARKING.md) for isolated model ownership
+and the updated build timer. Historical measurements below predate this phase.
+
+## Phase 6.2 — persistent recommendation change tracking
+
+PostgreSQL records changes to recommendation inputs at commit. Phase 6.2
+left recommendation serving, cache keys, TTLs, model lifecycle, ranking,
 response contracts and worker behavior unchanged. A generation advance alone
 does not refresh a model or invalidate the existing Redis keys.
 

@@ -80,6 +80,9 @@ def rss_sample():
 
 def python_containers(*roots):
     """Approximate retained Python containers/scalars, counting shared references once."""
+    from gc import get_referents
+    from types import MappingProxyType
+
     seen = set()
 
     def size(obj):
@@ -87,9 +90,11 @@ def python_containers(*roots):
             return 0
         seen.add(id(obj))
         total = sys.getsizeof(obj)
-        if isinstance(obj, dict):
+        if isinstance(obj, MappingProxyType):
+            total += sum(size(ref) for ref in get_referents(obj))
+        elif isinstance(obj, dict):
             total += sum(size(k) + size(v) for k, v in obj.items())
-        elif isinstance(obj, (list, tuple, set)):
+        elif isinstance(obj, (list, tuple, set, frozenset)):
             total += sum(size(v) for v in obj)
         return total
 

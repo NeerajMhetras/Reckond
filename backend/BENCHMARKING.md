@@ -300,10 +300,12 @@ then closes it at shutdown. Neither action is part of a service measurement.
   per-table heap/TOAST size and combined index bytes use PostgreSQL size
   functions for mapped tables in the current schema. Missing privileges
   produce unavailable sizes. SQLite size probes report unsupported.
-* `service.py` temporarily isolates the two process-wide model references and
-  restores them in a finally block. Only use the standalone process. The
-  benchmark suppresses existing model debug prints. Each cold iteration
-  clears model references and runs the real constructors once. The first
+* `service.py` uses a private lifecycle manager per cold iteration and
+  retains the final captured state for warm scoring. Application state is
+  untouched. Use the standalone process because stdout is redirected.
+  Build timing includes opening the input transaction and reading its source
+  version. SQL probes include the generation and projection queries.
+  Fresh publication validation is outside the build measurement. The first
   empty-model-cache times appear separately in first_build_ms. Builds are
   never warmups. Later rebuilds may use warm database or OS caches.
 * Content construction streams scalar projections with a 2,048-row fetch
@@ -321,7 +323,7 @@ then closes it at shutdown. Neither action is part of a service measurement.
   to dense form. Preference and similarity timings call the existing scorer,
   including its normal one-user score output. Content selection is the
   production hybrid comprehension over unseen items.
-* Collaborative build includes the ORM ratings query and centered item
+* Collaborative build includes the scalar ratings projection and centered item
   vectors. User/item counts describe actual participants. Standalone scoring
   uses the requested limit. Candidate retrieval and similarity are summed
   within each call. The existing algorithm starts from ratings of at least
@@ -342,7 +344,7 @@ then closes it at shutdown. Neither action is part of a service measurement.
   70/30 weighting. Ranking includes result ID selection. Database retrieval
   includes mapping the final rows. media_serialization includes lazy loads
   while building media dictionaries. Popularity fallback is labeled in
-  service.path. Unexecuted hybrid stages stay unavailable.
+  service.path with its reason in service.fallback. Unexecuted hybrid stages stay unavailable.
 * `metrics.py` uses perf_counter_ns and reports milliseconds. Statistics use
   population standard deviation and linear interpolation at (n−1) × p.
   A star and small_sample flag identify fewer than 100 observations. A

@@ -121,3 +121,16 @@ def sql(request):
         return output
 
     return execute
+
+
+@pytest.fixture
+def seed_tracking():
+    """SQLite projection tests have no PostgreSQL tracking triggers."""
+    from app.models.recommendation_generation import RecommendationGeneration, RecommendationTrackingEpoch
+
+    def seed(engine):
+        with engine.begin() as conn:
+            conn.execute(RecommendationTrackingEpoch.__table__.insert(), dict(epoch=uuid4()))
+            conn.execute(RecommendationGeneration.__table__.insert(),
+                         [dict(name=name, generation=1) for name in ("catalog", "content", "ratings")])
+    return seed

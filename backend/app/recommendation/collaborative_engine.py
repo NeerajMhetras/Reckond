@@ -1,9 +1,10 @@
-
+from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from math import sqrt
+from types import MappingProxyType
 
-from collections import defaultdict
-
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.interactions.rating import Rating
@@ -13,36 +14,36 @@ MIN_COMMON_USERS = 3
 MIN_RATING_FOR_RECOMMENDATION = 7
 
 
-@dataclass
+@dataclass(frozen=True)
 class CollaborativeModel:
     # user_id -> {entertainment_id: rating}
-    user_ratings: dict[int, dict[int, int]]
+    user_ratings: Mapping[int, Mapping[int, int]]
 
     # entertainment_id -> {user_id: rating}
-    item_vectors: dict[int, dict[int, int]]
+    item_vectors: Mapping[int, Mapping[int, int]]
 
     # user_id -> average rating
-    user_averages: dict[int, float]
+    user_averages: Mapping[int, float]
 
     # entertainment_id -> {user_id: centered rating}
-    centered_vectors: dict[int, dict[int, float]]
+    centered_vectors: Mapping[int, Mapping[int, float]]
 
     # entertainment_id -> centered vector norm
-    vector_norms: dict[int, float]
+    vector_norms: Mapping[int, float]
 
     # user_id -> set of rated entertainment IDs
-    user_item_index: dict[int, set[int]]
+    user_item_index: Mapping[int, frozenset[int]]
 
 
-_collaborative_model: CollaborativeModel | None = None
+def load_ratings(db: Session):
+    return db.execute(select(Rating.user_id, Rating.entertainment_id, Rating.rating)).all()
 
 
-def build_collaborative_model(db: Session, *, _mark=None) -> CollaborativeModel:
+def _freeze_nested(values):
+    return MappingProxyType({key: MappingProxyType(row) for key, row in values.items()})
 
-    ratings = db.query(Rating).all()
-    if _mark:
-        _mark("ratings_load")
 
+def build_collaborative_model(ratings) -> CollaborativeModel:
     user_ratings = defaultdict(dict)
     item_vectors = defaultdict(dict)
 
@@ -70,48 +71,23 @@ def build_collaborative_model(db: Session, *, _mark=None) -> CollaborativeModel:
     }
 
     user_item_index = {
-        user_id: set(items.keys())
+        user_id: frozenset(items.keys())
         for user_id, items in user_ratings.items()
     }
 
     return CollaborativeModel(
-        user_ratings=dict(user_ratings),
-        item_vectors=dict(item_vectors),
-        user_averages=user_averages,
-        centered_vectors=centered_vectors,
-        vector_norms=vector_norms,
-        user_item_index=user_item_index,
+        user_ratings=_freeze_nested(user_ratings),
+        item_vectors=_freeze_nested(item_vectors),
+        user_averages=MappingProxyType(user_averages),
+        centered_vectors=_freeze_nested(centered_vectors),
+        vector_norms=MappingProxyType(vector_norms),
+        user_item_index=MappingProxyType(user_item_index),
     )
 
 
-def get_collaborative_model(db: Session) -> CollaborativeModel:
-
-    global _collaborative_model
-
-    if _collaborative_model is None:
-        import time
-
-        print("Building collaborative model...", flush=True)
-        start = time.perf_counter()
-
-        model = build_collaborative_model(db)
-
-        print(
-            f"Collaborative model built in "
-            f"{time.perf_counter() - start:.3f}s; "
-            f"{len(model.user_ratings)} users, "
-            f"{len(model.item_vectors)} items",
-            flush=True,
-        )
-
-        _collaborative_model = model
-
-    return _collaborative_model
-
-
 def cosine_similarity(
-    vector_a: dict[int, float],
-    vector_b: dict[int, float],
+    vector_a: Mapping[int, float],
+    vector_b: Mapping[int, float],
     norm_a: float,
     norm_b: float,
 ) -> float:

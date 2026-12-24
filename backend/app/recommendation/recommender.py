@@ -1,20 +1,25 @@
-from collections import defaultdict
+from dataclasses import dataclass
 import time
 from sqlalchemy.orm import Session
 
 from app.recommendation.result_loader import load_recommendation_media
 from app.models.interactions.entertainment_log import EntertainmentLog
-from app.models.interactions.rating import Rating
-
-# from app.recommendation.content_based import get_similar_media
-
-from app.recommendation.content_engine import get_content_model,get_content_scores
-
+from app.recommendation.content_engine import get_content_scores
 from app.recommendation.popularity import get_popular_media
-
-from app.recommendation.collaborative_engine import get_collaborative_recommendations, get_collaborative_model
-
+from app.recommendation.collaborative_engine import get_collaborative_recommendations
+from app.recommendation.generations import GlobalSnapshot, ratings_snapshot
+from app.recommendation.lifecycle import Published, Version
 from app.utils.media_serializer import build_media_response
+
+
+@dataclass(frozen=True)
+class RecommendationInfo:
+    snapshot: GlobalSnapshot
+    content_version: Version | None
+    collaborative_version: Version | None
+    content: str
+    collaborative: str
+    fallback: str | None
 
 
 def get_rating_weight(rating: int) -> float:
@@ -40,16 +45,27 @@ def recommend_for_user(
     db: Session,
     user_id: int,
     limit: int = 10,
-    *, _mark=None,
+    *, state: Published, observe=None, _mark=None,
 ):
     start = time.perf_counter()
-    ratings = (
-        db.query(Rating)
-        .filter(
-            Rating.user_id == user_id
-        )
-        .all()
-    )
+    snapshot, ratings = ratings_snapshot(db, user_id)
+    content_status = state.freshness("content", snapshot)
+    collaborative_status = state.freshness("collaborative", snapshot)
+
+    def report(reason=None):
+        if observe:
+            observe(RecommendationInfo(
+                snapshot, state.content.version if state.content else None,
+                state.collaborative.version if state.collaborative else None,
+                content_status, collaborative_status, reason,
+            ))
+
+    def popularity(reason):
+        if _mark:
+            _mark(fallback=True)
+        report(reason)
+        return get_popular_media(db=db, user_id=user_id, limit=limit)
+
     print("ratings query:", time.perf_counter() - start)
 
 
@@ -91,13 +107,9 @@ def recommend_for_user(
     if _mark:
         _mark("seen_filter")
     if not ratings:
-        if _mark:
-            _mark(fallback=True)
-        return get_popular_media(
-            db=db,
-            user_id=user_id,
-            limit=limit
-        )
+        return popularity("cold_start")
+    if content_status != "current" or collaborative_status != "current":
+        return popularity("degraded")
 
     # ================================================
     # CONTENT-BASED SCORES
@@ -106,9 +118,8 @@ def recommend_for_user(
     if _mark:
         _mark()
     content_start = time.perf_counter()
-    content_scores = defaultdict(float)
 
-    content_model = get_content_model(db)
+    content_model = state.content.model
 
     content_score_array = get_content_scores(
         content_model,
@@ -136,7 +147,7 @@ def recommend_for_user(
 
     collaborative_start = time.perf_counter()
 
-    collaborative_model = get_collaborative_model(db)
+    collaborative_model = state.collaborative.model
 
     print(
         f"Collaborative model retrieval: "
@@ -247,13 +258,7 @@ def recommend_for_user(
     )
 
     if not candidate_ids:
-        if _mark:
-            _mark(fallback=True)
-        return get_popular_media(
-            db=db,
-            user_id=user_id,
-            limit=limit
-        )
+        return popularity("no_candidates")
 
     # ================================================
     # HYBRID SCORE
@@ -326,4 +331,5 @@ def recommend_for_user(
     ]
     if _mark:
         _mark("media_serialization")
+    report()
     return response

@@ -1,25 +1,19 @@
 import time
 
-from app.database.database import SessionLocal
-from app.recommendation.content_engine import build_content_model,get_content_scores
+from app.database.database import SessionLocal, engine
+from app.recommendation.content_engine import get_content_scores
+from app.recommendation.lifecycle import build_candidate
 from app.models.interactions.rating import Rating
 
 
-db = SessionLocal()
-
-
-
-try:
+def main():
     start = time.perf_counter()
-
-    model = build_content_model(db)
-    user_id = 1
-
-    ratings = (
-        db.query(Rating)
-        .filter(Rating.user_id == user_id)
-        .all()
-    )
+    model = build_candidate(engine, "content").model
+    if model is None:
+        print("Empty catalog or vocabulary")
+        return
+    with SessionLocal() as db:
+        ratings = db.query(Rating).filter(Rating.user_id == 1).all()
     score_start = time.perf_counter()
 
     scores = get_content_scores(
@@ -32,7 +26,7 @@ try:
         f"{time.perf_counter() - score_start:.4f}s"
     )
 
-    print(f"Number of scores: {len(scores)}")
+    print(f"Number of scores: {len(scores) if scores is not None else 0}")
 
     elapsed = time.perf_counter() - start
 
@@ -41,5 +35,6 @@ try:
     print(f"Matrix shape: {model.tfidf_matrix.shape}")
     print(f"Vocabulary size: {len(model.vectorizer.vocabulary_)}")
 
-finally:
-    db.close()
+
+if __name__ == "__main__":
+    main()

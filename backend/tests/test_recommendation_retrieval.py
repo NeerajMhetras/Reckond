@@ -20,19 +20,21 @@ from app.models.media.book.book import Author
 from app.models.media.game.game import Platform
 from app.models.media.series.series import SeriesType
 from app.recommendation import recommender
+from app.recommendation.lifecycle import Published
 from app.recommendation.result_loader import load_recommendation_media
 from app.schemas.recommendation.recommendation import RecommendationResponse
 from app.utils.media_serializer import build_media_response
 
 
 @pytest.fixture
-def engine():
+def engine(seed_tracking):
     db = create_engine("sqlite://")
     metadata = Entertainment.metadata
     try:
         metadata.create_all(db, tables=[
             t for t in metadata.tables.values() if not t.name.startswith(("ingestion_", "backfill_"))
         ])
+        seed_tracking(db)
         yield db
     finally:
         db.dispose()
@@ -122,13 +124,12 @@ def seed_ranked(engine, kinds, people):
 
 def measure_hybrid(engine, limit):
     # Exclude model builds and use separate identity maps for each service call.
-    with isolated_models():
-        with Session(engine) as db:
-            recommender.get_content_model(db)
-            recommender.get_collaborative_model(db)
+    with isolated_models(engine) as manager:
+        manager.initialize()
+        state = manager.capture()
         with Session(engine) as db, sql_sample(db.connection()) as before:
             with patch.object(recommender, "load_recommendation_media", lazy_load):
-                expected = recommender.recommend_for_user(db, 1, limit)
+                expected = recommender.recommend_for_user(db, 1, limit, state=state)
         with Session(engine) as db, sql_sample(db.connection()) as after:
             strict(db)
             counts = {}
@@ -137,7 +138,7 @@ def measure_hybrid(engine, limit):
                 assert not kwargs.get("fallback")
                 counts[name] = sum(after.patterns.values())
 
-            actual = recommender.recommend_for_user(db, 1, limit, _mark=mark)
+            actual = recommender.recommend_for_user(db, 1, limit, state=state, _mark=mark)
 
     assert actual == expected
     adapter = TypeAdapter(list[RecommendationResponse])
@@ -199,11 +200,11 @@ def test_popularity_order_seen_items_and_query_bound(engine):
                     for i in (4, 3, 2, 1)]
     with Session(engine) as db, sql_sample(db.connection()) as probe:
         strict(db)
-        assert recommender.recommend_for_user(db, 1, 4) == expected
+        assert recommender.recommend_for_user(db, 1, 4, state=Published()) == expected
     count = sum(probe.patterns.values())
     assert count <= 20
     with Session(engine) as db:
-        assert recommender.recommend_for_user(db, 1, 2) == expected[:2]
+        assert recommender.recommend_for_user(db, 1, 2, state=Published()) == expected[:2]
     print(f"mixed popularity: {count}")
 
 

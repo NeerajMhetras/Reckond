@@ -13,13 +13,13 @@ from app.benchmarks.network import http_report, measure_cache
 from app.benchmarks.report import compare, write_json
 from app.models import Entertainment, Rating, User
 from app.models.media.entertainment import MediaType
-from app.recommendation import collaborative_engine as cf
+from app.recommendation.lifecycle import ModelManager
 from app.recommendation import content_engine as content
 from app.scripts.benchmark import main, run
 
 
 @pytest.fixture
-def isolated():
+def isolated(seed_tracking):
     engine = create_engine("sqlite://")
     metadata = Entertainment.metadata
     metadata.create_all(engine, tables=[
@@ -27,6 +27,7 @@ def isolated():
         if not table.name.startswith(("ingestion_", "backfill_"))
     ])
     try:
+        seed_tracking(engine)
         yield engine
     finally:
         engine.dispose()
@@ -111,6 +112,7 @@ def test_insufficient_ratings_and_fallback(isolated):
         db.add(User(id=8, username="no-ratings", email="empty@example.test", password_hash="secret"))
     report = run(isolated, Config(iterations=1, warmups=0, user_id=8))
     assert report["service"]["path"] == "popularity"
+    assert report["service"]["fallback"] == "cold_start"
     assert report["metrics_ms"]["hybrid.ranking"]["count"] == 0
     assert report["metrics_ms"]["service.warm"]["count"] == 1
 
@@ -147,13 +149,16 @@ def test_real_engines_json_and_comparison(isolated, tmp_path):
 
 def test_failure_cleanup(isolated):
     seed(isolated, 1)
-    original = content._content_model, cf._collaborative_model
+    manager = ModelManager(isolated)
+    manager.initialize()
+    original = manager.capture()
+    assert original.content.model and original.collaborative.model
     returned = []
     event.listen(isolated, "checkin", lambda *args: returned.append(True))
     with patch.object(content, "build_content_model", side_effect=RuntimeError("private")):
         with pytest.raises(RuntimeError):
             run(isolated, Config())
-    assert (content._content_model, cf._collaborative_model) == original
+    assert manager.capture() is original
     assert len(returned) >= 2
 
 
@@ -229,9 +234,11 @@ def test_observation_keeps_recommendations_identical(isolated):
     from app.recommendation.recommender import recommend_for_user
 
     seed(isolated, 4)
-    with isolated_models(), Session(isolated) as db:
-        original = recommend_for_user(db, 1)
-        observed = recommend_for_user(db, 1, _mark=Stages())
+    with isolated_models(isolated) as manager, Session(isolated) as db:
+        manager.initialize()
+        state = manager.capture()
+        original = recommend_for_user(db, 1, state=state)
+        observed = recommend_for_user(db, 1, state=state, _mark=Stages())
         assert observed == original and len(observed) == 2
 
 

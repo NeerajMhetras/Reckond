@@ -94,3 +94,15 @@ def user_snapshot(db: Session, user_id: int) -> UserSnapshot:
 def combined_snapshot(db: Session, user_id: int) -> CombinedSnapshot:
     user, values = _user_row(db, user_id, *_globals())
     return CombinedSnapshot(_global_snapshot(*values), user)
+
+
+def ratings_snapshot(db: Session, user_id: int):
+    """Read request ratings and their generation in one statement, even for cold users."""
+    from app.models.interactions.rating import Rating
+
+    counters = select(*_globals()).subquery()
+    statement = (select(*counters.c, Rating.entertainment_id, Rating.rating)
+                 .select_from(counters).outerjoin(Rating, Rating.user_id == user_id)
+                 .execution_options(autoflush=False))
+    rows = db.execute(statement).all()
+    return _global_snapshot(*rows[0][:4]), rows if rows[0].entertainment_id is not None else []

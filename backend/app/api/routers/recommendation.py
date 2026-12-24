@@ -1,6 +1,6 @@
 import logging
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.orm import Session
 
@@ -12,9 +12,6 @@ from app.models.user.user import User
 from app.recommendation.recommender import recommend_for_user
 from app.schemas.recommendation.recommendation import RecommendationResponse
 
-from app.recommendation.collaborative import (
-    get_collaborative_recommendations
-)
 from app.core.cache import cache, recommendation_cache_key
 from app.core.config import settings
 
@@ -32,6 +29,7 @@ router = APIRouter(
     response_model=list[RecommendationResponse]
 )
 async def get_for_you(
+    request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -44,7 +42,8 @@ async def get_for_you(
     logger.info("Recommendation cache MISS user_id=%s", current_user.id)
     recommendations = recommend_for_user(
         db=db,
-        user_id=current_user.id
+        user_id=current_user.id,
+        state=request.app.state.recommendation_models.capture(),
     )
     cache.set(
         cache_key,

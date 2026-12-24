@@ -1,7 +1,7 @@
 """Independent reference for the pre-projection feature graph and weighting."""
 from collections import Counter
 from types import SimpleNamespace
-from unittest.mock import patch
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -21,11 +21,13 @@ from app.models.media.game.game import Platform
 from app.models.media.series.series import AnimationType, SeriesType
 from app.recommendation import content_engine as engine
 from app.recommendation import recommender
+from app.recommendation.content_metadata import load_media_for_features
+from app.recommendation.lifecycle import build_candidate
 from app.recommendation.feature_builder import build_feature_text
 
 
 @pytest.fixture
-def database():
+def database(seed_tracking):
     db = create_engine("sqlite://")
     metadata = Entertainment.metadata
     try:
@@ -33,6 +35,7 @@ def database():
             t for t in metadata.tables.values()
             if not t.name.startswith(("ingestion_", "backfill_"))
         ])
+        seed_tracking(db)
         yield db
     finally:
         db.dispose()
@@ -156,12 +159,12 @@ def check_equivalence(database):
     seed(database)
     texts, old = reference(database)
     with Session(database) as db:
-        values = engine.load_media_for_features(db)
+        values = load_media_for_features(db)
         assert not db.identity_map
-        timer = Stages()
-        new = engine.build_content_model(db, _mark=timer)
-        assert set(timer.elapsed) == {"metadata_load", "features", "tfidf"}
-    assert [row.id for row in values] == old.media_ids == new.media_ids
+    timer = Stages()
+    new = build_candidate(database, "content", _mark=timer).model
+    assert set(timer.elapsed) == {"metadata_load", "features", "tfidf"}
+    assert [row.id for row in values] == old.media_ids == list(new.media_ids)
     assert new.media_id_to_index == old.media_id_to_index
     analyze = old.vectorizer.build_analyzer()
     for row, text in zip(values, texts, strict=True):
@@ -189,10 +192,13 @@ def check_equivalence(database):
         assert engine.get_content_scores(model, []) is None
 
     def recommendations(model):
-        with Session(database) as db, patch.object(recommender, "get_content_model", return_value=model):
-            return recommender.recommend_for_user(db, user_id=1, limit=10)
+        with Session(database) as db:
+            return recommender.recommend_for_user(db, user_id=1, limit=10,
+                state=replace(state, content=replace(state.content, model=model)))
 
-    with isolated_models():
+    with isolated_models(database) as manager:
+        manager.initialize()
+        state = manager.capture()
         before, after = recommendations(old), recommendations(new)
     assert len(after) == len(before) == 7
     assert [row["media"]["id"] for row in after] == [row["media"]["id"] for row in before]
@@ -212,9 +218,10 @@ def test_postgresql_projection_equivalence(postgres_service):
 
 def test_empty_catalog(database):
     with Session(database) as db:
-        assert engine.load_media_for_features(db) == original_graph(db) == []
-        with pytest.raises(ValueError, match="empty vocabulary"):
-            engine.build_content_model(db)
+        rows = load_media_for_features(db)
+        assert rows == original_graph(db) == []
+    with pytest.raises(ValueError, match="empty vocabulary"):
+        engine.build_content_model(rows)
 
 
 def test_projection_scaling(database):
@@ -228,7 +235,7 @@ def test_projection_scaling(database):
             def no_orm_objects(session, obj):
                 pytest.fail(f"Unexpected ORM object: {type(obj).__name__}")
 
-            rows = engine.load_media_for_features(db)
+            rows = load_media_for_features(db)
         print(f"titles={len(rows)}, first movie cast={len(rows[0].cast)}, "
               f"ORM={sum(old.patterns.values())}, projected={sum(new.patterns.values())}")
         return rows, sum(old.patterns.values()), sum(new.patterns.values())
