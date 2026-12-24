@@ -121,6 +121,16 @@ class ModelManager:
         with self._lock:
             return self._state
 
+    def published_version(self, kind: Kind) -> tuple[Version | None, bool]:
+        """Return only metadata so the event loop never owns a retired model."""
+        with self._lock:
+            candidate = getattr(self._state, kind)
+            return (candidate.version, candidate.model is None) if candidate else (None, False)
+
+    def read_generations(self) -> GlobalSnapshot:
+        with input_session(self._engine) as db:
+            return global_snapshot(db)
+
     def status(self, kind: Kind) -> BuildStatus:
         with self._lock:
             return self._status[kind]
@@ -141,7 +151,7 @@ class ModelManager:
             with self._lock:
                 self._status[kind] = BuildStatus(running=True, error=type(exc).__name__,
                                                  outcome="closed" if self._closed else "failed")
-            logger.warning("%s model build failed (%s)", kind, type(exc).__name__)
+            logger.debug("%s model build failed (%s)", kind, type(exc).__name__)
             return False
         finally:
             with self._lock:
@@ -176,11 +186,16 @@ class ModelManager:
             self._status[kind] = BuildStatus(self._status[kind].running, observed=target, outcome=outcome)
             return outcome == "published"
 
-    def shutdown(self):
+    def stop_publication(self):
+        """Fence workers immediately, independently of potentially expensive disposal."""
         with self._lock:
             self._closed = True
             for kind, status in self._status.items():
                 self._status[kind] = replace(status, outcome="closed")
+
+    def shutdown(self):
+        self.stop_publication()
+        with self._lock:
             previous = self._state
             self._state = Published()
         # Potentially large object graphs are released outside the lock.

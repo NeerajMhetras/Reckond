@@ -28,7 +28,7 @@ router = APIRouter(
     "/for-you",
     response_model=list[RecommendationResponse]
 )
-async def get_for_you(
+def get_for_you(
     request: Request,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
@@ -36,10 +36,10 @@ async def get_for_you(
     cache_key = recommendation_cache_key(current_user.id)
     cached = cache.get(cache_key)
     if cached is not None:
-        logger.info("Recommendation cache HIT user_id=%s", current_user.id)
+        logger.info("Recommendation cache HIT")
         return cached
 
-    logger.info("Recommendation cache MISS user_id=%s", current_user.id)
+    logger.info("Recommendation cache MISS")
     recommendations = recommend_for_user(
         db=db,
         user_id=current_user.id,

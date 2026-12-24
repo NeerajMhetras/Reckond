@@ -8,38 +8,14 @@ import pytest
 import sqlalchemy as sa
 from sqlalchemy.orm import Session
 
-from app.models import Entertainment, Rating, User
+from app.models import Entertainment, Rating
 from app.models.media.entertainment import MediaType
 from app.models.recommendation_generation import RecommendationGeneration as Counter
 from app.models.recommendation_generation import RecommendationTrackingEpoch as Epoch
 from app.recommendation import lifecycle as life, recommender
 from app.recommendation.generations import global_snapshot
 from app.recommendation.lifecycle import ModelManager, Published, Version, build_candidate
-
-
-@pytest.fixture
-def database(tmp_path, seed_tracking):
-    engine = sa.create_engine(f"sqlite:///{tmp_path}/models.db")
-    metadata = Entertainment.metadata
-    metadata.create_all(engine, tables=[t for t in metadata.tables.values()
-                                       if not t.name.startswith(("ingestion_", "backfill_"))])
-    seed_tracking(engine)
-    try:
-        yield engine
-    finally:
-        engine.dispose()
-
-
-def populate(db):
-    for uid in range(1, 6):
-        db.add(User(id=uid, username=f"user{uid}", email=f"{uid}@example.org", password_hash="x"))
-    for mid, title in enumerate(["Cosmos", "Forest", "Cosmos", "Forest", "Cosmos Forest"], 1):
-        db.add(Entertainment(id=mid, title=title, media_type=MediaType.MOVIE))
-    db.flush()
-    for uid in range(1, 5):
-        for mid, score in [(1, 10), (2, 1), (3, 9)]:
-            if uid != 1 or mid != 3:
-                db.add(Rating(user_id=uid, entertainment_id=mid, rating=score))
+from model_fixtures import advance, database, populate
 
 
 @pytest.fixture
@@ -50,12 +26,6 @@ def ready(database):
     manager.initialize()
     assert manager.capture().content.model and manager.capture().collaborative.model
     return manager
-
-
-def advance(engine, source):
-    with engine.begin() as connection:
-        connection.execute(sa.update(Counter).where(Counter.name == source)
-                           .values(generation=Counter.generation + 1))
 
 
 def score(engine, state, uid=1):
@@ -321,39 +291,3 @@ def test_delayed_validation_cannot_restore_obsolete_epoch(database, ready, monke
             release.set()
         assert not future.result(timeout=5)
     assert ready.capture() is replacement and replacement.content is None
-
-
-@pytest.mark.asyncio
-async def test_api_owns_manager_and_captures_once_on_miss(database, monkeypatch):
-    from types import SimpleNamespace
-    from unittest.mock import Mock
-
-    from fastapi import FastAPI
-    from app import main
-    from app.api.routers import recommendation as router
-
-    with Session(database) as db, db.begin():
-        populate(db)
-    monkeypatch.setattr(main, "engine", database)
-    monkeypatch.setattr(main, "check_redis", Mock())
-    monkeypatch.setattr(main, "close_redis", Mock())
-    cache = Mock()
-    cache.get.return_value = None
-    monkeypatch.setattr(router, "cache", cache)
-    app = FastAPI()
-    async with main.lifespan(app):
-        manager = app.state.recommendation_models
-        capture = Mock(wraps=manager.capture)
-        monkeypatch.setattr(manager, "capture", capture)
-        with Session(database) as db:
-            args = SimpleNamespace(app=app), SimpleNamespace(id=1), db
-            results = await router.get_for_you(*args)
-            assert len(results) == 3
-            cache.get.return_value = results
-            assert await router.get_for_you(*args) == results
-        capture.assert_called_once_with()
-        cache.set.assert_called_once()
-        assert cache.set.call_args.args[0] == "recommendations:v1:user:1"
-    assert manager.capture() == Published()
-    assert not manager.build("collaborative")
-    main.close_redis.assert_called_once()

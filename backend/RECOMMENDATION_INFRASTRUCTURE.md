@@ -1,16 +1,150 @@
 # Reckond recommendation infrastructure
 
+## Phase 6.4 — automatic background refresh
+
+FastAPI owns one `RefreshCoordinator` in `app.state.recommendation_refresh`
+and one `ModelManager` in `app.state.recommendation_models` per lifespan.
+PostgreSQL is authoritative. Only the manager owns model payloads.
+The coordinator keeps scheduling metadata and uses the existing manager
+for generation reads, construction, publication and shutdown.
+
+The Redis startup check still runs before serving, off the event loop.
+Startup then launches the first generation poll without waiting for the
+database or model construction. The first successful poll schedules both
+missing slots immediately. A versioned empty catalog, empty vocabulary or
+empty rating set counts as processed until its source advances. The
+coordinator can recover from a database outage. Authentication, popularity
+queries and generation validation still need a working database.
+
+### Scheduling rules
+
+Settings are seconds. Set these environment variables or add them to
+`backend/.env` before starting each process. The double underscore selects
+a field within `RECOMMENDATION_REFRESH`.
+
+| Setting | Default |
+|---|---:|
+| `RECOMMENDATION_REFRESH__POLL_SECONDS` | 5 |
+| `RECOMMENDATION_REFRESH__CONTENT_DEBOUNCE` | 10 |
+| `RECOMMENDATION_REFRESH__CONTENT_MAX_DELAY` | 60 |
+| `RECOMMENDATION_REFRESH__COLLABORATIVE_DEBOUNCE` | 2 |
+| `RECOMMENDATION_REFRESH__COLLABORATIVE_MAX_DELAY` | 5 |
+| `RECOMMENDATION_REFRESH__RETRY_INITIAL` | 5 |
+| `RECOMMENDATION_REFRESH__RETRY_MAX` | 300 |
+
+Intervals and retry limits must be finite and positive. Debounce can be
+zero. The initial retry ceiling cannot exceed the maximum.
+
+- A single serial poller reads the epoch and global counters in a short
+  read-only transaction. The next interval starts after a successful read.
+  Content depends on content_generation and collaborative on
+  ratings_generation. Catalog-only and preference-only changes do not
+  schedule either model.
+- Each slot has one pending batch. On a newly observed version, the
+  monotonic deadline is the earlier of last change plus debounce and
+  first change plus maximum delay. Repeated observations of an unchanged
+  generation do not reset the timer. Workers wake at their deadlines even
+  between polls. Continuous changes cannot extend the original batch cap.
+- These limits bound batching from observation, not time from commit to
+  publication. Add polling delay, database and thread availability, any
+  active build, construction and validation time, retries and scheduling
+  overhead. A deadline that expires during another build is eligible as
+  soon as that slot becomes free.
+- Starting a build consumes the batch. Observations during construction
+  form the next batch. Publication validation can also reveal a newer
+  target before the next poll. For inputs at 100 with the database at 105,
+  the manager can publish 100 and the coordinator retains a request for
+  105. It skips the follow-up if construction already captured the latest
+  desired generation. Same-epoch observations never move backwards.
+- A poll observing a new epoch resets old batching and retry state and
+  requests missing or incompatible models immediately. Publication checks
+  the live epoch independently. The first accepted model in the new epoch
+  clears the other old slot. Late old-epoch results cannot replace a
+  current-epoch publication. Epoch UUIDs are never ordered numerically.
+  Restore procedures still require epoch rotation.
+- The poller and both slots have independent failure counts. On consecutive
+  failures each retry delay is a uniform 80–100% of the exponential ceiling
+  (5, 10, 20, 40, 80, 160, 300 seconds by default). Retry time is a lower
+  bound on scheduling. Poll failure preserves pending work. A failed build
+  retains the previous valid publication. Recovery clears the corresponding
+  backoff. There is no retry limit or growing queue.
+
+### Execution and shutdown
+
+The event loop handles timers and small metadata updates. A one-thread
+poll executor and a separate two-thread build executor run synchronous
+work. One coroutine per slot awaits each submission to completion before
+submitting again. At most one poll and two builds are outstanding. Every
+database read has its own session. Builders keep the read-only REPEATABLE
+READ input snapshot and return the connection before fitting. The manager
+still enforces one build per slot and holds no lock during I/O or scoring.
+
+The recommendation route and authentication dependency are synchronous
+FastAPI callables. FastAPI dispatches them through its request thread pool.
+The request-scoped session is used sequentially by authentication and
+scoring, never handed to refresh threads. The unchanged v1 Redis key can
+return an old response without checking model freshness and can retain a
+degraded response until expiration or existing invalidation. On misses,
+the Phase 6.3 rules below still distinguish cold start from degraded
+popularity. Phase 6.5 owns future cache consistency.
+
+Normal shutdown fences new builds and publication first, cancels poll and
+timer coroutines, discards pending batches, joins both executors off-loop,
+releases manager-owned model references and closes Redis. Cancellation
+cannot stop a running database call or CPU fit. Shutdown waits for those
+calls and their session cleanup. There is no hard deadline. A hung driver
+or fit can delay shutdown, and forced process termination cannot guarantee
+cleanup. Existing reader references survive manager shutdown.
+
+Each application process polls and fits independently. Concurrent builds
+can compete with requests for database connections, CPU, the Python GIL
+and memory. Budget for both old and new models and temporary build inputs
+per process. Validate aggregate resource use and refresh skew before scaling
+worker count. There is no distributed locking or artifact sharing.
+
+### Internal status and validation
+
+From the application event loop, use `coordinator.status("content")`,
+`coordinator.status("collaborative")` and `coordinator.poll_status()`.
+Status includes desired and published epochs and generations, signed lag
+within an epoch, freshness relative to the last observation, active and
+pending flags, deadline, start, duration, last publication, failure class,
+consecutive failures and retry time. Poll status includes last success
+and next attempt. Times are process-local monotonic seconds. During outages,
+use the poll status to interpret stale observations. Request-time checks
+use the database directly. Structured log records include target changes,
+build starts and completions, first failures and poll recovery. Repeated
+build failures use debug level. No public diagnostics endpoint was added.
+
+```bash
+cd /home/neeraj/Storage/Unified_entertainment_platform/backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+python -m pytest -q tests/test_model_refresh.py tests/test_model_lifecycle.py \
+  tests/test_content_projection.py tests/test_recommendation_retrieval.py tests/test_benchmark.py
+python -m pytest -q tests
+```
+
+The PostgreSQL integration test uses a disposable migrated cluster. It
+checks empty initialization, mixed inserts, a committed title change and
+a rating mutation against actual model inputs and published generations.
+No live migration or manual rebuild is needed.
+
+The Phase 6.4 sandbox run passed all 62 socket-independent focused cases.
+The full run collected 219 tests and reported 160 passes, eight failures
+and 51 setup errors. All 59 unsuccessful cases reported PostgreSQL Unix
+socket bind denial. The runs used a temporary process-only 5 ms selector
+polling cap for sandbox asyncio wakeups. Run the commands above normally
+on a socket-capable host to verify the five remaining focused cases and
+the complete suite.
+
 ## Phase 6.3 — process-local model lifecycle
 
-The FastAPI lifespan creates one `ModelManager(engine)` per application
-instance, calls `initialize()` synchronously before accepting requests and
-calls `shutdown()` on exit. This replaces the two lazy module globals in
-the active engines. Startup attempts content and collaborative construction
-independently. A failed build records an exception class without keeping
-the exception, traceback, database parameters or model inputs alive.
-Initialization can serve in degraded mode if an initial build fails.
-A functioning database and valid generation tracking are still required.
-The implementation uses the existing Phase 6.2 schema at `b642df19a702`.
+The manager still supports explicit synchronous initialization for isolated
+callers. Phase 6.4 supersedes the original synchronous application startup.
+A failed build records an exception class without retaining exception frames
+or inputs. The existing Phase 6.2 schema at `b642df19a702` is required.
 
 ### Ownership and input consistency
 
@@ -89,22 +223,8 @@ HTTP responses keep the existing schema. A failed rebuild can still serve
 a previous model when its exact version matches. Missing or corrupt global
 tracking state raises an error instead of inventing a version.
 
-**Operational trade-off.** A single ratings or feature generation advance
-can move all rated cache misses to popularity until the affected slot is
-explicitly rebuilt or the process restarts. This phase provides no automatic
-refresh, polling, debounce or background execution. Phase 6.4 owns refresh
-orchestration. The unchanged `recommendations:v1:user:{id}` cache can serve
-previous responses before any lifecycle check and can cache degraded
-responses for the existing TTL. It offers no generation-aware consistency.
-Cache identity and invalidation remain Phase 6.5 work.
-
-Startup now pays both builds per process. Replacement can temporarily hold
-old and new models plus detached inputs, feature strings and fitting
-scratch space. Slow readers may retain multiple generations. Independent
-builds can overlap. Budget for both slots and multiply by the number of
-server processes. Sparse storage and batched retrieval are preserved.
-Long input reads can retain database snapshots until projection completes.
-No shared artifacts, distributed synchronization or new dependencies.
+The fallback can apply to all rated users during a refresh gap.
+Long input reads can retain snapshots until projection completes.
 
 ### Phase 6.3 validation
 
@@ -314,7 +434,7 @@ The disposable single-backend mixed check passed 100 commits, 2,000 titles,
 generation totals, stable account identity and epoch, marker cleanup and
 lease validity. Concurrent deadlock and worker checks require local sockets.
 The earlier local result of 186 passing tests predates two new checks.
-The suite now collects 188. All 15 focused socket-free migration and snapshot tests passed. Run as a non-root user with PostgreSQL server
+The Phase 6.2 suite collected 188. All 15 focused socket-free migration and snapshot tests passed. Run as a non-root user with PostgreSQL server
 and client binaries on PATH and the normal backend environment configured.
 The pinned runtime includes Alembic, Mako and MarkupSafe. Development
 requirements include runtime, pytest and pytest-asyncio. Benchmark scripts

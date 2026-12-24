@@ -1,12 +1,29 @@
 from pathlib import Path
-from pydantic import Field
+from pydantic import BaseModel, Field, FiniteFloat, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 
+class RefreshSettings(BaseModel):
+    poll_seconds: FiniteFloat = Field(default=5, gt=0)
+    content_debounce: FiniteFloat = Field(default=10, ge=0)
+    content_max_delay: FiniteFloat = Field(default=60, gt=0)
+    collaborative_debounce: FiniteFloat = Field(default=2, ge=0)
+    collaborative_max_delay: FiniteFloat = Field(default=5, gt=0)
+    retry_initial: FiniteFloat = Field(default=5, gt=0)
+    retry_max: FiniteFloat = Field(default=300, gt=0)
+
+    @model_validator(mode="after")
+    def check_retry(self):
+        if self.retry_initial > self.retry_max:
+            raise ValueError("retry_initial must not exceed retry_max")
+        return self
+
+
 class Settings(BaseSettings):
+    RECOMMENDATION_REFRESH: RefreshSettings = Field(default_factory=RefreshSettings)
     SECRET_KEY: str
     TMDB_API_KEY: str
     DATABASE_URL: str
@@ -27,7 +44,7 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     model_config = SettingsConfigDict(
-        env_file=BASE_DIR / ".env"
+        env_file=BASE_DIR / ".env", env_nested_delimiter="__"
     )
 
 

@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -27,19 +28,24 @@ from app.core.redis import check_redis, close_redis
 from app.core.config import settings
 from app.database.database import engine
 from app.recommendation.lifecycle import ModelManager
+from app.recommendation.refresh import RefreshCoordinator
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    check_redis()
+    await asyncio.to_thread(check_redis)
     models = ModelManager(engine)
     _app.state.recommendation_models = models
+    refresh = RefreshCoordinator(models, settings.RECOMMENDATION_REFRESH)
+    _app.state.recommendation_refresh = refresh
     try:
-        models.initialize()
+        refresh.start()
         yield
     finally:
-        models.shutdown()
-        close_redis()
+        try:
+            await refresh.shutdown()
+        finally:
+            await asyncio.to_thread(close_redis)
 
 
 app = FastAPI(
