@@ -1,47 +1,12 @@
 """Exercise Alembic's rendered SQL in disposable, socket-free PostgreSQL clusters."""
-import os
-import shutil
-import subprocess
-import sys
-from pathlib import Path
-
 import pytest
+
+from postgres_migrations import migration
 
 
 BASE = "e17c1c0a9ea6"
 MOVIE = "71c9276fb4be"
 SERIES = "33dbde472556"
-
-
-def migration(direction, revisions):
-    return subprocess.check_output(
-        [sys.executable, "-m", "alembic", direction, revisions, "--sql"],
-        cwd=Path(__file__).resolve().parents[1], text=True,
-        env=dict(os.environ, DATABASE_URL="postgresql+psycopg2://tester@/postgres"),
-    )
-
-
-@pytest.fixture
-def sql(tmp_path):
-    if os.geteuid() == 0 or not all(shutil.which(c) for c in ("initdb", "postgres")):
-        pytest.skip("Requires PostgreSQL server binaries and a non-root user")
-    data = tmp_path / "data"
-    subprocess.run(["initdb", "-D", data, "--no-locale", "-E", "UTF8", "-A", "trust"],
-                   check=True)
-
-    def execute(statement, *, rejected_by=None):
-        # Single-user mode accepts blank-line-delimited commands with -j.
-        output = subprocess.check_output(
-            ["postgres", "--single", "-j", "-D", data, "-c", "log_error_verbosity=verbose",
-             "postgres"], input=statement + "\n\n", stderr=subprocess.STDOUT, text=True,
-        )
-        if rejected_by:
-            assert "23514" in output and rejected_by in output, output
-        else:
-            assert "ERROR:" not in output, output
-        return output
-
-    return execute
 
 
 def check_schema(sql, revision):
@@ -60,7 +25,7 @@ def check_schema(sql, revision):
 
 
 def test_fresh_upgrade_and_compatible_downgrades(sql):
-    sql(migration("upgrade", "head"))
+    sql(migration("upgrade", SERIES))
     check_schema(sql, SERIES)
     sql(migration("downgrade", f"{SERIES}:{MOVIE}"))
     check_schema(sql, MOVIE)

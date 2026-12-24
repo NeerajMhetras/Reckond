@@ -34,3 +34,7 @@ from app.models.interactions.entertainment_log import EntertainmentLog
 from app.models.ingestion_job import IngestionJob
 from app.models.ingestion_schedule import IngestionSchedule
 from app.models.ingestion_backfill import BackfillPlan, BackfillPartition
+
+from app.models.recommendation_generation import (
+    RecommendationGeneration, RecommendationTrackingEpoch, RecommendationUserGeneration,
+)
