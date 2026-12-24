@@ -1,53 +1,24 @@
-import logging
-
-from fastapi import APIRouter, Depends, Request
-from fastapi.encoders import jsonable_encoder
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.orm import Session
 
+from app.core.redis import redis_client
+from app.core.security import Principal, get_principal
 from app.database.dependencies import get_db
-from app.core.security import get_current_user
-
-from app.models.user.user import User
-
-from app.recommendation.recommender import recommend_for_user
+from app.recommendation.cache import CACHE_HEADER
+from app.recommendation.request import recommendations
 from app.schemas.recommendation.recommendation import RecommendationResponse
 
-from app.core.cache import cache, recommendation_cache_key
-from app.core.config import settings
+router = APIRouter(prefix="/recommendations", tags=["Recommendations"])
 
 
-logger = logging.getLogger(__name__)
-
-router = APIRouter(
-    prefix="/recommendations",
-    tags=["Recommendations"]
-)
-
-
-@router.get(
-    "/for-you",
-    response_model=list[RecommendationResponse]
-)
+@router.get("/for-you", response_model=list[RecommendationResponse])
 def get_for_you(
     request: Request,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    response: Response,
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-    cache_key = recommendation_cache_key(current_user.id)
-    cached = cache.get(cache_key)
-    if cached is not None:
-        logger.info("Recommendation cache HIT")
-        return cached
-
-    logger.info("Recommendation cache MISS")
-    recommendations = recommend_for_user(
-        db=db,
-        user_id=current_user.id,
-        state=request.app.state.recommendation_models.capture(),
-    )
-    cache.set(
-        cache_key,
-        jsonable_encoder(recommendations),
-        settings.RECOMMENDATION_CACHE_TTL,
-    )
-    return recommendations
+    state = request.app.state.recommendation_models.capture()
+    rows, info = recommendations(db, principal, state, redis_client)
+    response.headers[CACHE_HEADER] = info.outcome
+    return rows

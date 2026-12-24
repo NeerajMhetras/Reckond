@@ -14,7 +14,8 @@ from sqlalchemy.orm import Session
 from app import main
 from app.api.routers import recommendation as router
 from app.core.config import RefreshSettings, Settings
-from app.core.security import create_access_token
+from app.core.security import create_access_token, Principal
+from app.recommendation.generations import user_snapshot
 from app.database.dependencies import get_db
 from app.models import Entertainment, Rating
 from app.models.recommendation_generation import RecommendationTrackingEpoch as Epoch
@@ -113,7 +114,7 @@ async def test_startup_api_and_shutdown(seeded, monkeypatch):
     monkeypatch.setattr(main, "close_redis", Mock(side_effect=redis_call))
     cache = Mock()
     cache.get.return_value = None
-    monkeypatch.setattr(router, "cache", cache)
+    monkeypatch.setattr(router, "redis_client", cache)
     app = FastAPI()
     app.include_router(router.router)
     app.dependency_overrides[get_db] = session
@@ -126,7 +127,8 @@ async def test_startup_api_and_shutdown(seeded, monkeypatch):
         assert coordinator.status("content")["active"]
         capture = Mock(wraps=manager.capture)
         monkeypatch.setattr(manager, "capture", capture)
-        token = create_access_token({"sub": "1"})
+        with Session(seeded) as db:
+            token = create_access_token(Principal(1, user_snapshot(db, 1).account_revision).claims())
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test",
                                      headers={"Authorization": f"Bearer {token}"}) as client:
@@ -135,11 +137,10 @@ async def test_startup_api_and_shutdown(seeded, monkeypatch):
             assert [row["media"]["id"] for row in response.json()] == [3]
             assert len({db for db, _ in queries}) == 1 and len(queries) >= 3
             assert all(tid != loop_thread for _, tid in queries)
-            cache.get.return_value = response.json()
-            assert (await client.get("/recommendations/for-you")).json() == response.json()
+            assert response.headers["X-Recommendation-Cache"] == "bypass"
         capture.assert_called_once_with()
-        cache.set.assert_called_once()
-        assert cache.set.call_args.args[0] == "recommendations:v1:user:1"
+        cache.get.assert_not_called()
+        cache.setex.assert_not_called()
     finally:
         stopping = asyncio.create_task(context.__aexit__(None, None, None))
         try:
@@ -407,7 +408,7 @@ async def test_automatic_recovery_and_hybrid_route(seeded, monkeypatch):
     monkeypatch.setattr(life.content, "build_content_model", flaky_build)
     cache = Mock()
     cache.get.return_value = None
-    monkeypatch.setattr(router, "cache", cache)
+    monkeypatch.setattr(router, "redis_client", cache)
     app = FastAPI()
     app.include_router(router.router)
 
@@ -425,17 +426,22 @@ async def test_automatic_recovery_and_hybrid_route(seeded, monkeypatch):
         manager = app.state.recommendation_models
         capture = Mock(wraps=manager.capture)
         monkeypatch.setattr(manager, "capture", capture)
-        token = create_access_token({"sub": "1"})
+        with Session(seeded) as db:
+            token = create_access_token(Principal(1, user_snapshot(db, 1).account_revision).claims())
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                      headers={"Authorization": f"Bearer {token}"}) as client:
             response = await client.get("/recommendations/for-you")
             assert response.status_code == 200
             assert [row["media"]["id"] for row in response.json()] == [3, 5, 4]
-            cache.get.return_value = response.json()
-            assert (await client.get("/recommendations/for-you")).json() == response.json()
-        capture.assert_called_once_with()
-        cache.set.assert_called_once()
-        assert cache.set.call_args.args[0] == "recommendations:v1:user:1"
+            capture.assert_called_once_with()
+            assert response.headers["X-Recommendation-Cache"] == "miss"
+            cache.get.return_value = cache.setex.call_args.args[2]
+            hit = await client.get("/recommendations/for-you")
+            assert hit.json() == response.json()
+            assert hit.headers["X-Recommendation-Cache"] == "hit"
+        assert capture.call_count == 2
+        cache.setex.assert_called_once()
+        assert cache.setex.call_args.args[0].startswith("recommendations:v2:")
     assert manager.capture() == Published()
     assert not manager.build("collaborative")
     main.close_redis.assert_called_once()

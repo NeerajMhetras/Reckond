@@ -19,9 +19,10 @@ def run(engine, config):
     snapshot, uid = catalog(engine, config.user_id)
     report.update(catalog=snapshot, user_id=uid)
     measurements = Measurements()
-    benchmark_service(engine, config, snapshot, uid, measurements, report)
+    state = benchmark_service(engine, config, snapshot, uid, measurements, report)
     report.update(measurements.report())
-    report["cache"] = cache_report(config, uid)
+    report["cache"] = cache_report(config, uid, engine, state)
+    del state
     report["http"] = http_report(config)
     return report
 

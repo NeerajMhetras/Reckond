@@ -21,6 +21,10 @@ class InvalidGenerationState(RuntimeError):
     """Tracking is incomplete or corrupt. Never interpret missing state as zero."""
 
 
+class MissingAccount(InvalidGenerationState):
+    """No account is visible in this snapshot."""
+
+
 @dataclass(frozen=True)
 class GlobalSnapshot:
     epoch: UUID
@@ -82,7 +86,7 @@ def _user_row(db, user_id, *columns):
             .outerjoin(Preference, Preference.user_id == User.id).where(User.id == user_id))
     row = db.execute(stmt.execution_options(autoflush=False)).one_or_none()
     if row is None:
-        raise InvalidGenerationState("Account does not exist")
+        raise MissingAccount("Account does not exist")
     user = UserSnapshot(row[0], _counter(row[1], "preference"), _revision(row[2], "account revision"))
     return user, row[3:]
 
@@ -106,3 +110,12 @@ def ratings_snapshot(db: Session, user_id: int):
                  .execution_options(autoflush=False))
     rows = db.execute(statement).all()
     return _global_snapshot(*rows[0][:4]), rows if rows[0].entertainment_id is not None else []
+
+
+def request_snapshot(db: Session, user_id: int) -> tuple[CombinedSnapshot, bool]:
+    """Account, counters and cold-start eligibility in one statement, without loading ratings."""
+    from app.models.interactions.rating import Rating
+
+    rated = select(Rating.id).where(Rating.user_id == user_id).exists()
+    user, values = _user_row(db, user_id, *_globals(), rated)
+    return CombinedSnapshot(_global_snapshot(*values[:4]), user), values[4]

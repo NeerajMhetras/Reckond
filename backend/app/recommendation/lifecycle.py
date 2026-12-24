@@ -76,9 +76,21 @@ class BuildStatus:
 
 @contextmanager
 def input_session(engine: Engine):
-    with Session(engine, autoflush=False) as db, db.begin():
-        if engine.dialect.name == "postgresql":
+    with Session(engine, autoflush=False) as db, read_snapshot(db):
+        yield db
+
+
+@contextmanager
+def read_snapshot(db: Session):
+    """Start a fresh read transaction before the first data query."""
+    with db.begin():
+        if db.get_bind().dialect.name == "postgresql":
             db.connection().exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        elif db.get_bind().dialect.name == "sqlite":
+            # sqlite3 legacy mode otherwise starts no transaction on a SELECT.
+            conn = db.connection()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN")
         yield db
 
 

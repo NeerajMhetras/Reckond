@@ -1,5 +1,124 @@
 # Reckond recommendation infrastructure
 
+## Phase 6.5 — generation-aware recommendation caching
+
+**Deployment change.** Deploy the authentication and recommendation code
+together across all API processes. Require a fresh login for existing
+sessions. Both access and refresh tokens now contain a signed
+`account_revision` claim alongside the numeric subject. Tokens without
+that claim return 401. Do not leave older API workers serving v1 during
+cutover. No new migration is needed beyond `b642df19a702`.
+
+### Snapshot and authentication
+
+Login obtains the password hash and revision in the same joined query.
+Refresh validates the signed subject and revision against the live account
+and carries the same revision forward. Other authenticated routes check
+both fields in their user query. For recommendations the synchronous
+authentication dependency verifies the access token without checking out
+a database connection. A decoded principal alone does not authorize a
+cache read.
+
+The synchronous route captures one immutable published state. The fresh
+request session starts a dedicated PostgreSQL REPEATABLE READ, READ ONLY
+transaction. Its first data statement reads the user, account revision,
+preference generation, global generations, epoch and existence of ratings.
+A missing user or revision mismatch returns 401 before Redis access. An
+incomplete tracking installation fails closed. Numeric ID reuse cannot
+turn the old credentials into credentials for the replacement account.
+
+The GET runs inside this transaction. On a miss the same snapshot supplies
+ratings, logs, popularity, candidate retrieval, metadata and response
+materialization. The code validates the complete projection and encodes
+the cache value before leaving the transaction. FastAPI receives detached
+data. The connection returns to the pool before SETEX. This trades one
+bounded Redis read while holding a connection for a single authoritative
+snapshot without another transaction or re-keying. A cache hit still
+requires PostgreSQL. No publication lock is held after model capture.
+
+### Eligibility and key format
+
+`app/recommendation/cache.py` defines the frozen identity. Keys are
+`recommendations:v2:<sha256>` over sorted compact JSON with named fields,
+integer counters, explicit nulls and canonical UUID strings. All keys
+include schema version 2, algorithm version 1, epoch, user ID, account
+revision, preference generation, catalog generation, ratings generation,
+mode and limit. The HTTP limit remains 10. Increment the algorithm version
+when changing recommendation semantics and the schema version for
+incompatible wire changes.
+
+| Mode | Additional dependencies | Cache behavior |
+|---|---|---|
+| Hybrid | Desired content generation and actual content and collaborative model generations | Read and publish only when both payloads are present and match their source generations and epoch |
+| Genuine cold start | None. Content and both model fields are null | Users without ratings can reuse popularity across model rebuilds. Ratings affect popularity, catalog affects rendered titles and preferences affect seen items |
+| Degraded popularity | Ineligible | Missing, empty, stale, future or wrong-epoch models for rated users bypass reads and writes, including startup or failed builds that leave no compatible publication |
+| No hybrid candidates or incomplete retrieval | Ineligible for publication | A hybrid miss can fall back to popularity or omit unavailable titles. Never store that result as a successful hybrid response |
+
+A failed rebuild can leave a compatible previous state in service. The
+same eligibility checks apply. A request keeps its captured identity for
+both operations. If generation 101 commits during scoring at 100, the
+old request may finish and store under 100 only. Concurrent misses may
+duplicate work. Compatible processes can share entries. A process with
+stale models cannot read a current hybrid entry. Newer models are also
+rejected relative to an older request snapshot.
+
+Database triggers remain the only generation writers. Rating and log
+services no longer delete keys. Direct SQL, cascades and committed imports
+change reachability through the same counters. Rollbacks preserve the old
+identity. No v1 reads, scans, bulk deletes or active eviction are needed.
+Old entries expire naturally. The default `RECOMMENDATION_CACHE_TTL` of
+300 seconds controls storage retention. Redis capacity must accommodate
+multiple retired keys per user until expiry.
+
+### Resilience and diagnostics
+
+A key-bound SHA-256 checksum protects against accidental corruption and
+misplaced values. It does not authenticate a malicious Redis writer.
+Restrict Redis access to trusted services. Reads validate strict JSON types,
+complete type-specific media details, finite scores, uniqueness and list
+bounds. Invalid entries are recomputed and may be replaced. Redis failures
+return the computed response. A failed GET skips SETEX for that request.
+Connect and socket timeouts are 200 ms each, with zero client retries.
+These are per-operation settings, not a total deadline for DNS, pool waits,
+multiple reads or request execution. Failed computations do not publish.
+
+Structured `recommendation_cache` logs include outcome, lookup outcome,
+mode, both freshness labels and bypass reason, without user IDs, tokens,
+keys or payloads. The response body is unchanged. The low-cardinality
+`X-Recommendation-Cache` header reports `hit`, `miss`, `bypass`,
+`invalid`, `read_failure` or `write_failure`. The HTTP benchmark counts
+these per mode, treating missing or unrecognized headers as unknown.
+The optional direct Redis probe derives an eligible v2 key from its own
+state and snapshot and performs only reads. See [benchmarking](BENCHMARKING.md).
+
+### Phase 6.5 validation
+
+Use PostgreSQL server binaries as a non-root user. The Redis integration
+test launches a disposable Redis or Valkey process with TCP disabled,
+persistence disabled and a private Unix socket. It skips if the executable
+or socket support is unavailable. Tests never require clearing a live cache.
+
+```bash
+cd /home/neeraj/Storage/Unified_entertainment_platform/backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+python -m pytest -q -rs tests/test_recommendation_cache.py
+python -m pytest -q -rs tests/test_recommendation_cache.py tests/test_model_refresh.py \
+  tests/test_model_lifecycle.py tests/test_content_projection.py \
+  tests/test_recommendation_retrieval.py tests/test_benchmark.py
+python -m pytest -q -rs tests
+```
+
+The sandbox run collected 248 tests. Of those, 184 passed, 11 failed
+and 52 had setup errors. All 63 unsuccessful cases reported PostgreSQL
+socket bind denial. The disposable Redis case skipped for the same
+restriction. The tests used a process-only 5 ms selector polling cap for
+sandbox asyncio wakeups. The 86 socket-independent focused cases passed.
+In PostgreSQL single-user mode the generated lookup query observed a
+committed rating, both counter advances and the transition out of cold
+start. Concurrent PostgreSQL and real Redis verification remain local.
+
 ## Phase 6.4 — automatic background refresh
 
 FastAPI owns one `RefreshCoordinator` in `app.state.recommendation_refresh`
@@ -81,12 +200,9 @@ still enforces one build per slot and holds no lock during I/O or scoring.
 
 The recommendation route and authentication dependency are synchronous
 FastAPI callables. FastAPI dispatches them through its request thread pool.
-The request-scoped session is used sequentially by authentication and
-scoring, never handed to refresh threads. The unchanged v1 Redis key can
-return an old response without checking model freshness and can retain a
-degraded response until expiration or existing invalidation. On misses,
-the Phase 6.3 rules below still distinguish cold start from degraded
-popularity. Phase 6.5 owns future cache consistency.
+The Phase 6.5 route owns one session for account checks and scoring.
+It never hands that session to refresh threads. Cache eligibility preserves
+the Phase 6.3 distinction between cold start and degraded popularity.
 
 Normal shutdown fences new builds and publication first, cancels poll and
 timer coroutines, discards pending batches, joins both executors off-loop,
@@ -202,13 +318,11 @@ generations remain separate from the global model versions.
 
 ### Request behavior and limitations
 
-On a v1 cache miss the route passes one captured state to
-`recommend_for_user(..., state=state)`. A single outer-joined SELECT reads
-the user's rating projection and global generation snapshot together,
-including users with no ratings. This avoids an extra query and keeps
-ratings consistent with the version check. The existing log, metadata and
-popularity queries retain the caller's isolation. Under READ COMMITTED
-they can see later commits. This is not a transaction-wide response snapshot.
+On a miss or bypass, the route passes one captured state to
+`recommend_for_user(..., state=state)`. The rating projection and global
+generation snapshot share one SELECT. All service queries use the isolation
+of their caller. The Phase 6.5 endpoint supplies a single read-only
+REPEATABLE READ transaction for the entire operation.
 
 | Inputs at the request snapshot | Action | Internal fallback reason |
 |---|---|---|
@@ -576,8 +690,8 @@ or directly reset counters as a shortcut. Restrict tracking DML to trusted
 roles. Privileged operations bypassing triggers require a controlled reset.
 
 A restore can bring back a previously used epoch and counters. **Rotate the
-epoch after every restore or clone before enabling future versioned caching.**
-Keep writers and future cache consumers stopped, verify tracking integrity
+epoch after every restore or clone before serving cached recommendations.**
+Keep writers and cache consumers stopped, verify tracking integrity
 and use a maintenance transaction on the restored database only.
 
 ```sql
@@ -587,12 +701,11 @@ WHERE singleton RETURNING epoch;
 COMMIT;
 ```
 
-Require exactly one new UUID and verify it using the inspection CLI. A future
-cache must include the epoch and account revision. Discard old derived model
+Require exactly one new UUID and verify it using the inspection CLI. The v2
+cache includes the epoch and account revision. Discard old derived model
 state after restoration. Rotation alone does not repair missing rows or
 triggers. For an incomplete restore, reinstall tracking with all consumers
-stopped and verify coverage before resuming. Existing v1 cache entries do
-not use this epoch.
+stopped and verify coverage before resuming. Legacy v1 entries remain unreachable.
 
 Drain writers before downgrading b642df19a702 to ece1d237e01d. The migration
 locks and checks the empty queue, restores immediate invoker updates and drops the

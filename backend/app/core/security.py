@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+from uuid import UUID
 from passlib.context import CryptContext
 from fastapi.security import OAuth2PasswordBearer
 from fastapi import HTTPException,Depends,status
@@ -8,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
 from app.models.user.user import User
+from app.models.recommendation_generation import RecommendationUserGeneration as Account
 
 from app.core.config import settings
 
@@ -73,73 +76,49 @@ def create_refresh_token(data: dict):
         )
     )
 
-def decode_refresh_token(refresh_token: str):
+@dataclass(frozen=True)
+class Principal:
+    user_id: int
+    account_revision: UUID
 
-    credentials_exception = HTTPException(
-        status_code=401,
-        detail="Invalid refresh token"
-    )
+    def claims(self):
+        return {"sub": str(self.user_id), "account_revision": str(self.account_revision)}
 
+
+def unauthorized():
+    return HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
+
+
+def _principal(token: str, expected: str) -> Principal:
     try:
-        payload = jwt.decode(
-            refresh_token,
-            SECRET_KEY,
-            algorithms=[ALGORITHM]
-        )
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        if payload.get("type") != expected:
+            raise unauthorized()
+        uid = int(payload["sub"])
+        revision = UUID(payload["account_revision"])
+        if not revision.int or not 0 < uid <= 2147483647:
+            raise unauthorized()
+        return Principal(uid, revision)
+    except (JWTError, KeyError, ValueError, TypeError, AttributeError):
+        raise unauthorized() from None
 
-        user_id = payload.get("sub")
-        token_type = payload.get("type")
 
-        if user_id is None:
-            raise credentials_exception
+def get_principal(token: str = Depends(oauth2_scheme)) -> Principal:
+    """Decode only. Every consumer must match the revision in its own DB snapshot."""
+    return _principal(token, "access")
 
-        if token_type != "refresh":
-            raise credentials_exception
 
-        return user_id
+def decode_refresh_token(refresh_token: str) -> Principal:
+    return _principal(refresh_token, "refresh")
 
-    except JWTError:
-        raise credentials_exception
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
-    db: Session = Depends(get_db)
+    principal: Principal = Depends(get_principal),
+    db: Session = Depends(get_db),
 ):
-
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials"
-    )
-    
-    try:
-        payload = jwt.decode(
-            token,
-            SECRET_KEY,
-            algorithms=[ALGORITHM]
-        )
-
-        user_id = payload.get("sub")
-
-        if user_id is None:
-            raise credentials_exception
-
-        token_type = payload.get("type")
-
-        if token_type != "access":
-            raise credentials_exception
-
-    except JWTError:
-
-        raise credentials_exception
-
-    user = (
-        db.query(User)
-        .filter(User.id == int(user_id))
-        .first()
-    )
-
+    user = (db.query(User).join(Account, Account.user_id == User.id)
+            .filter(User.id == principal.user_id, Account.account_revision == principal.account_revision)
+            .first())
     if user is None:
-
-        raise credentials_exception
-
+        raise unauthorized()
     return user

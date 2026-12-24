@@ -160,3 +160,4 @@ def benchmark_service(engine, config, catalog, uid, measurements, report):
     with open(os.devnull, "w") as sink, redirect_stdout(sink):
         state = cold(engine, config, catalog, measurements, report)
         warm(engine, config, uid, measurements, report, state)
+        return state

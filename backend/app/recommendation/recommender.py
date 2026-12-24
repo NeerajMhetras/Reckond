@@ -331,5 +331,5 @@ def recommend_for_user(
     ]
     if _mark:
         _mark("media_serialization")
-    report()
+    report("incomplete" if len(response) != len(media_ids) else None)
     return response

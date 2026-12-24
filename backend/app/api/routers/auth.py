@@ -4,10 +4,10 @@ from sqlalchemy.orm import Session
 
 from app.database.dependencies import get_db
 
-from app.schemas.user.user import Token,UserCreate,UserResponse,RefreshTokenRequest
+from app.schemas.user.user import Token, UserCreate, UserResponse, RefreshTokenRequest
 
 
-from app.services.user_service import login_user,create_user,refresh_access_token
+from app.services.user_service import login_user, create_user, refresh_access_token
 
 
 router = APIRouter(
@@ -16,11 +16,10 @@ router = APIRouter(
 )
 
 @router.post(
-        "/",
-        response_model=UserResponse
+    "/",
+    response_model=UserResponse
 )
-
-async def register_user(
+def register_user(
     user: UserCreate,
     db: Session = Depends(get_db)
 ):
@@ -30,7 +29,7 @@ async def register_user(
     "/login",
     response_model=Token
 )
-async def login(
+def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db)
 ):
@@ -41,8 +40,9 @@ async def login(
     "/refresh",
     response_model=Token
 )
-async def refresh_token(
-    request: RefreshTokenRequest
+def refresh_token(
+    request: RefreshTokenRequest,
+    db: Session = Depends(get_db)
 ):
 
-    return refresh_access_token(request.refresh_token)
+    return refresh_access_token(request.refresh_token, db)

@@ -163,9 +163,10 @@ def test_failure_cleanup(isolated):
 
 
 def test_cache_read_only():
+    from app.recommendation.cache import encode
     class Cache:
         def get(self, key):
-            return "[]" if key == "existing" else None
+            return encode(key, []) if key == "existing" else None
     cfg = Config(iterations=2, warmups=1)
     result = measure_cache(Cache(), "existing", cfg)
     assert result["hit"]["count"] == result["miss"]["count"] == 2
@@ -191,12 +192,13 @@ def test_http_bounded_concurrency(monkeypatch):
             pair.wait(timeout=3)
         with guard:
             active -= 1
-        return httpx.Response(200, json=[])
+        return httpx.Response(200, json=[], headers={"X-Recommendation-Cache": "hit" if concurrent else "miss"})
 
     cfg = Config(iterations=4, warmups=2, concurrency=2, http_local_dev=8000)
     result = http_report(cfg, transport=httpx.MockTransport(handle))
     assert result["metrics_ms"]["concurrent"]["count"] == 4
     assert result["metrics_ms"]["sequential"]["count"] == 4
+    assert result["cache_outcomes"] == {"sequential": {"miss": 4}, "concurrent": {"hit": 4}}
     assert calls == 12 and peak == 2 and "secret-bearer" not in json.dumps(result)
 
 

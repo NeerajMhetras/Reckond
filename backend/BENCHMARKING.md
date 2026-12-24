@@ -248,13 +248,13 @@ python -m app.scripts.benchmark run --cache --user-id "$USER_ID" --iterations 20
   --output benchmark-results/cache.benchmark.json
 ```
 
-Cache probes use a dedicated client for the configured Redis/Valkey server.
-A miss reads a unique absent key. A hit reads the existing
-recommendations:v1:user key for the selected user and decodes JSON using
-the same convention as JsonCache. This measures GET and decode only. An
-absent key, expiry or connection failure cannot be counted as a measured hit.
-No SET, DELETE, FLUSH or TTL changes are made by the probes. If needed, visit
-the development recommendation page normally before measuring cache hits.
+Cache probes use a dedicated client and derive the fixed-limit v2 key
+from a fresh account and generation snapshot and the benchmark's captured
+models. An ineligible state produces an unavailable result. A miss reads
+a unique absent key. A hit requires successful GET, checksum and response
+validation. This excludes identity construction time. The probe never
+populates, deletes or changes TTLs. Visit the development recommendation
+page with compatible models first if a populated key is desired.
 
 HTTP is disabled by default. Use only a dedicated nonproduction FastAPI
 instance already listening on IPv4 loopback. Never point the port at a
@@ -285,11 +285,14 @@ Only HTTP 200 responses contribute latency. Status codes and transport
 failures are counted separately. A failed warmup or batch stops further modes.
 The CLI returns a nonzero status for HTTP failure and writes the report.
 
-The actual endpoint can populate its normal TTL cache on a miss. HTTP
-latencies reflect whatever cache state the server encounters. They cannot
-be classified as hits or misses from the response alone. The CLI does not
-flush caches or restart the server. FastAPI lifespan checks Redis at startup,
-then closes it at shutdown. Neither action is part of a service measurement.
+The actual endpoint can populate its normal TTL cache on a miss. Use
+a fresh login after Phase 6.5 deployment. `http.cache_outcomes` counts
+confirmed `hit`, `miss`, `bypass`, `invalid`, `read_failure` and
+`write_failure` outcomes from the X-Recommendation-Cache header by request
+mode, excluding warmups. Failed requests and absent or unexpected headers
+count as unknown. HTTP latency statistics still include every HTTP 200.
+Historical v1 results above do not establish hit rates. The CLI does not
+flush caches or restart the server.
 
 ## Measurement design
 

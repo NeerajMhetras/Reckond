@@ -20,6 +20,7 @@ from app.models.media.book.book import Author
 from app.models.media.game.game import Platform
 from app.models.media.series.series import SeriesType
 from app.recommendation import recommender
+from app.recommendation.cache import ITEMS, encode, decode
 from app.recommendation.lifecycle import Published
 from app.recommendation.result_loader import load_recommendation_media
 from app.schemas.recommendation.recommendation import RecommendationResponse
@@ -99,6 +100,9 @@ def test_serializer_equivalence_and_missing_details(engine, kind):
         with sql_sample(db.connection()) as serialization:
             actual = {i: build_media_response(obj) for i, obj in loaded.items()}
         assert actual == expected
+        rows = ITEMS.validate_python([{"media": media, "score": .5} for media in actual.values()],
+                                     strict=True, extra="forbid")
+        assert decode("test", encode("test", rows)) == rows
         assert actual[1]["details"] and actual[2]["details"] is None
         assert not serialization.patterns
         assert sum(retrieval.patterns.values()) <= 7

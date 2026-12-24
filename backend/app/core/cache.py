@@ -16,29 +16,25 @@ class JsonCache:
             if value is None:
                 return None
             return json.loads(value)
-        except (redis.exceptions.RedisError, json.JSONDecodeError) as error:
-            logger.warning("Valkey cache read failed key=%s: %s", key, error)
+        except (redis.exceptions.RedisError, json.JSONDecodeError):
+            logger.warning("Valkey cache read failed")
             return None
 
     def set(self, key: str, value, ttl: int) -> bool:
         try:
             redis_client.setex(key, ttl, json.dumps(value))
             return True
-        except (redis.exceptions.RedisError, TypeError, ValueError) as error:
-            logger.warning("Valkey cache write failed key=%s: %s", key, error)
+        except (redis.exceptions.RedisError, TypeError, ValueError):
+            logger.warning("Valkey cache write failed")
             return False
 
     def delete(self, key: str) -> bool:
         try:
             redis_client.delete(key)
             return True
-        except redis.exceptions.RedisError as error:
-            logger.warning("Valkey cache invalidation failed key=%s: %s", key, error)
+        except redis.exceptions.RedisError:
+            logger.warning("Valkey cache invalidation failed")
             return False
 
 
 cache = JsonCache()
-
-
-def recommendation_cache_key(user_id: int) -> str:
-    return f"recommendations:v1:user:{user_id}"

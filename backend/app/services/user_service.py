@@ -5,7 +5,11 @@ from fastapi.security import OAuth2PasswordRequestForm
 
 from app.models.user.user import User
 from app.schemas.user.user import UserCreate,UserLogin
-from app.core.security import hash_password,verify_password,create_access_token,create_refresh_token,decode_refresh_token
+from app.core.security import (
+    Principal, hash_password, verify_password, create_access_token, create_refresh_token,
+    decode_refresh_token, get_current_user,
+)
+from app.models.recommendation_generation import RecommendationUserGeneration as Account
 
 
 def create_user(db: Session, user: UserCreate):
@@ -76,60 +80,27 @@ def get_user_by_id(db: Session, user_id: int):
     return user
 
 def login_user(db: Session, form_data: OAuth2PasswordRequestForm):
-    
-
-    email = form_data.username.strip().lower()
-    
-    db_user = (
-        db.query(User)
-        .filter(User.email == email)
-        .first()
-    )
-    if not db_user:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password"
-        )
-    if not verify_password(
-        form_data.password,
-        db_user.password_hash
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid email or password"
-        )
-    
-    access_token = create_access_token(
-        data={
-            "sub": str(db_user.id)
-        }
-    )
-
-    refresh_token = create_refresh_token(
-        data={
-            "sub": str(db_user.id)
-        }
-    )
-    return{
-        "access_token": access_token,
-        "refresh_token": refresh_token,
-        "token_type": "bearer"
+    # The password hash and account incarnation must come from the same row snapshot.
+    with db.begin():
+        account = (db.query(User.id, User.password_hash, Account.account_revision)
+                   .join(Account, Account.user_id == User.id)
+                   .filter(User.email == form_data.username.strip().lower()).first())
+    # Return the connection before password verification.
+    if account is None or not verify_password(form_data.password, account.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    claims = Principal(account.id, account.account_revision).claims()
+    return {
+        "access_token": create_access_token(claims),
+        "refresh_token": create_refresh_token(claims),
+        "token_type": "bearer",
     }
 
-def refresh_access_token(refresh_token: str):
 
-    user_id = decode_refresh_token(
-        refresh_token
-    )
-
-    access_token = create_access_token(
-        data={
-            "sub": str(user_id)
-        }
-    )
-
+def refresh_access_token(refresh_token: str, db: Session):
+    principal = decode_refresh_token(refresh_token)
+    get_current_user(principal, db)
     return {
-        "access_token": access_token,
+        "access_token": create_access_token(principal.claims()),
         "refresh_token": refresh_token,
-        "token_type": "bearer"
+        "token_type": "bearer",
     }
