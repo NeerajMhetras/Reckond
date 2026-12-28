@@ -1,3 +1,4 @@
+import { TrackingControls } from '../components/interactions/BehaviourControls'
 import { useEffect, useState } from 'react'
 import { api } from '../services/api'
 import { EmptyState, Notice, SkeletonGrid } from '../components/common/Feedback'
@@ -28,6 +29,7 @@ export function ProfilePage({ user }) {
 
   const displayUser = profile || user
   return <div className="page-content page-top profile-page">
+    <TrackingControls key={user.id} />
     {error && <Notice message={error} />}
     <section className="profile-header"><div><p className="eyebrow">YOUR RECKOND</p><h1 className="page-title">{displayUser.username}</h1><p className="muted">{displayUser.email}</p></div><div className="profile-stats"><span><strong>{ratings.length}</strong> ratings</span><span><strong>{reviews.length}</strong> reviews</span><span><strong>{logs.length}</strong> logged</span></div></section>
     <section className="profile-section"><div className="section-heading"><p className="eyebrow">RATED</p><h2>Your taste, in numbers.</h2></div>{ratings.length ? <div className="media-grid">{ratings.slice(0, 8).map((entry) => <MediaCard key={entry.id} item={entry.media} />)}</div> : <EmptyState message="Your ratings will appear here." />}</section>

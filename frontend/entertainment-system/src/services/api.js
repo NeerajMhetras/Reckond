@@ -37,7 +37,7 @@ async function refreshTokens() {
   return refreshPromise
 }
 
-async function request(path, options = {}, retry = true) {
+async function request(path, options = {}, retry = true, delivery = false) {
   const tokens = getTokens()
   const headers = new Headers(options.headers || {})
   if (tokens?.access_token) headers.set('Authorization', `Bearer ${tokens.access_token}`)
@@ -45,12 +45,13 @@ async function request(path, options = {}, retry = true) {
   const response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers })
   if (response.status === 401 && retry && tokens?.refresh_token) {
     await refreshTokens()
-    return request(path, options, false)
+    return request(path, options, false, delivery)
   }
   if (!response.ok) {
     const error = await response.json().catch(() => ({}))
     throw new Error(error.detail || 'Something went wrong')
   }
+  if (delivery) return { rows: await response.json(), proof: response.headers.get('X-Recommendation-Proof') }
   if (response.status === 204) return null
   return response.json()
 }
@@ -76,6 +77,19 @@ export const api = {
   importMedia: (externalId, mediaType) => request('/media/import', { method: 'POST', body: JSON.stringify({ external_id: externalId, media_type: mediaType }) }),
   details: (id) => request(`/media/${id}`),
   recommendations: () => request('/recommendations/for-you'),
+  delivery: async () => {
+    try {
+      return await request('/recommendations/for-you', { headers: { 'X-Request-Attribution': '1' } }, true, true)
+    } catch {
+      return { rows: await api.recommendations(), proof: null }
+    }
+  },
+  consent: () => request('/interactions/consent'),
+  setConsent: (enabled, version) => request('/interactions/consent', { method: 'PUT', body: JSON.stringify({ enabled, expected_version: version }) }),
+  eraseHistory: () => request('/interactions/events', { method: 'DELETE' }),
+  observe: (body) => request('/interactions/events', { method: 'POST', body }),
+  feedback: (id) => request(`/interactions/feedback/${id}`),
+  setFeedback: (id, state, version) => request(`/interactions/feedback/${id}`, { method: 'PUT', body: JSON.stringify({ state, expected_version: version }) }),
   watchlist: () => request('/watchlist/'),
   addToWatchlist: (id) => request('/watchlist/', { method: 'POST', body: JSON.stringify({ entertainment_id: id }) }),
   removeFromWatchlist: (id) => request(`/watchlist/${id}`, { method: 'DELETE' }),

@@ -1,0 +1,129 @@
+{
+  "catalog_sizes": [
+    4,
+    4
+  ],
+  "medians": {
+    "collaborative.build": {
+      "after_ms": 0.851477,
+      "before_ms": 0.851477,
+      "change_percent": 0.0
+    },
+    "collaborative.candidate_retrieval": {
+      "after_ms": 0.0050635,
+      "before_ms": 0.0050635,
+      "change_percent": 0.0
+    },
+    "collaborative.generation": {
+      "after_ms": 0.024306,
+      "before_ms": 0.024306,
+      "change_percent": 0.0
+    },
+    "collaborative.ratings_load": {
+      "after_ms": 0.804052,
+      "before_ms": 0.804052,
+      "change_percent": 0.0
+    },
+    "collaborative.similarity": {
+      "after_ms": 0.0047845000000000006,
+      "before_ms": 0.0047845000000000006,
+      "change_percent": 0.0
+    },
+    "content.build": {
+      "after_ms": 2.721081,
+      "before_ms": 2.721081,
+      "change_percent": 0.0
+    },
+    "content.features": {
+      "after_ms": 0.00908,
+      "before_ms": 0.00908,
+      "change_percent": 0.0
+    },
+    "content.metadata_load": {
+      "after_ms": 1.366792,
+      "before_ms": 1.366792,
+      "change_percent": 0.0
+    },
+    "content.preference": {
+      "after_ms": 0.25364149999999996,
+      "before_ms": 0.25364149999999996,
+      "change_percent": 0.0
+    },
+    "content.similarity": {
+      "after_ms": 0.5380485,
+      "before_ms": 0.5380485,
+      "change_percent": 0.0
+    },
+    "content.tfidf": {
+      "after_ms": 1.29513,
+      "before_ms": 1.29513,
+      "change_percent": 0.0
+    },
+    "hybrid.collaborative_candidates": {
+      "after_ms": 0.01774,
+      "before_ms": 0.01774,
+      "change_percent": 0.0
+    },
+    "hybrid.content_candidates": {
+      "after_ms": 0.7583035,
+      "before_ms": 0.7583035,
+      "change_percent": 0.0
+    },
+    "hybrid.content_selection": {
+      "after_ms": 0.005693,
+      "before_ms": 0.005693,
+      "change_percent": 0.0
+    },
+    "hybrid.database_retrieval": {
+      "after_ms": 0.8782625,
+      "before_ms": 0.8782625,
+      "change_percent": 0.0
+    },
+    "hybrid.media_serialization": {
+      "after_ms": 0.013340000000000001,
+      "before_ms": 0.013340000000000001,
+      "change_percent": 0.0
+    },
+    "hybrid.normalize_combine": {
+      "after_ms": 0.0063555,
+      "before_ms": 0.0063555,
+      "change_percent": 0.0
+    },
+    "hybrid.ranking": {
+      "after_ms": 0.004261,
+      "before_ms": 0.004261,
+      "change_percent": 0.0
+    },
+    "hybrid.seen_filter": {
+      "after_ms": 0.0074385,
+      "before_ms": 0.0074385,
+      "change_percent": 0.0
+    },
+    "service.response_json": {
+      "after_ms": 0.04711,
+      "before_ms": 0.04711,
+      "change_percent": 0.0
+    },
+    "service.warm": {
+      "after_ms": 2.447324,
+      "before_ms": 2.447324,
+      "change_percent": 0.0
+    },
+    "sql.collaborative": {
+      "after_ms": 0.059438,
+      "before_ms": 0.059438,
+      "change_percent": 0.0
+    },
+    "sql.content": {
+      "after_ms": 0.119924,
+      "before_ms": 0.119924,
+      "change_percent": 0.0
+    },
+    "sql.service": {
+      "after_ms": 0.064327,
+      "before_ms": 0.064327,
+      "change_percent": 0.0
+    }
+  },
+  "warnings": []
+}

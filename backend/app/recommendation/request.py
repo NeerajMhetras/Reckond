@@ -24,7 +24,7 @@ class CacheInfo:
     lookup: str
 
 
-def recommendations(db: Session, principal: Principal, state: Published, client):
+def recommendations(db: Session, principal: Principal, state: Published, client, *, on_delivery=None):
     encoded = None
     reason = None
     with read_snapshot(db):
@@ -51,6 +51,9 @@ def recommendations(db: Session, principal: Principal, state: Published, client)
                 outcome = "bypass"
             elif key and read != "read_failure":
                 encoded = encode(key, rows)
+
+        if on_delivery is not None:
+            on_delivery(snapshot.generations.epoch, rows)
 
     # Return the connection before any write, including a slow or failed SETEX.
     if encoded is not None and not store(client, key, encoded, settings.RECOMMENDATION_CACHE_TTL):

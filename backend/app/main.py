@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.health import Probes, router as health_router
 from app.recommendation.diagnostics import export, private_path
+from app.api.routers.interactions import router as interaction_router
 from app.api.routers.auth import router as auth_router
 from app.api.routers.user import router as user_router
 from app.api.routers.entertainment_log import router as entertainment_log_router
@@ -90,10 +91,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Recommendation-Proof"],
 )
 
 
 app.include_router(health_router)
+app.include_router(interaction_router)
 app.include_router(user_router)
 app.include_router(entertainment_log_router)
 app.include_router(entertainment_router)

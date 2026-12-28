@@ -38,3 +38,5 @@ from app.models.ingestion_backfill import BackfillPlan, BackfillPartition
 from app.models.recommendation_generation import (
     RecommendationGeneration, RecommendationTrackingEpoch, RecommendationUserGeneration,
 )
+
+from app.models.interactions.behaviour import TrackingConsent, InteractionEvent, ItemFeedback

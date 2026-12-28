@@ -26,7 +26,7 @@ function App() {
     <main>
       {routePath === '/' && <HomePage user={user} mediaType={mediaType} />}
       {routePath === '/search' && <SearchPage key={searchQuery} initialQuery={searchQuery || searchValue} />}
-      {routePath.startsWith('/media/') && <MediaDetailsPage id={routePath.split('/')[2]} user={user} />}
+      {routePath.startsWith('/media/') && <MediaDetailsPage key={routePath} id={routePath.split('/')[2]} user={user} />}
       {routePath === '/watchlist' && <WatchlistPage user={user} />}
       {routePath === '/profile' && <ProfilePage user={user} />}
       {routePath === '/login' && <AuthPage mode="login" onUser={setUser} />}

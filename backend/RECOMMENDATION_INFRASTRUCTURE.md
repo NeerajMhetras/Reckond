@@ -4,6 +4,84 @@
 regression pass. The accepted Phase 6.2 and 6.6 performance exceptions
 remain deferred to Phase 10 with the original targets unchanged.
 
+## Phase 7.2 interaction operations
+
+The new Alembic head is `c72e4950d138`. The Phase 6 migration examples below
+are historical and stop at `b642df19a702`. Apply the new additive revision
+through the normal reviewed deployment process before deploying interaction
+routes, then deploy the client. There is no opt-in backfill. Restrict writes
+to trusted roles. A code rollback can leave these tables intact. Downgrading
+drops consent, all passive history and explicit feedback. Never downgrade a
+populated environment for validation.
+
+See [collection and privacy semantics](PERSONALIZATION_ARCHITECTURE.md#3-implemented-storage-attribution-and-privacy-contract).
+Keep request bodies, Authorization and X-Recommendation-Proof out of logs and
+shared HTTP caches. Forward the custom attribution headers. Enforce TLS,
+trusted origins and ingress rate/body limits. Neither proof issuance nor
+event storage changes v2 cache identity, scoring, eligibility or model versions.
+Do not flush Redis. Before reopening a restored database, rotate the tracking
+epoch as in the Phase 6 restore procedure, reconcile erasures and withdrawals,
+and remove expired records. Never infer consent from a login or a rating.
+
+### Local verification
+
+From the repository root with PostgreSQL tools, Redis or Valkey and the
+development environment installed, run as a non-root user. Offline SQL
+rendering does not connect to the configured database. The migration test
+uses private PostgreSQL single-user mode for upgrade, rollback, downgrade
+and reinstallation. The concurrency fixture independently upgrades a fresh
+private cluster to head and clones its database for testing.
+
+```bash
+cd backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+unset PGHOSTADDR PGSERVICE RECOMMENDATION_STATUS_DIR
+python -m alembic heads
+python -m alembic upgrade b642df19a702:c72e4950d138 --sql
+python -m pytest -q -rs tests/test_interaction_migration.py tests/test_interactions.py tests/test_offline_baseline.py
+python -m pytest -q -rs tests
+cd ../frontend/entertainment-system
+node tests/observations.test.mjs
+npm run lint
+npm run build
+```
+
+Require the socket-backed tests to pass locally. Also check a private test
+account in a browser. Verify default off, enable, wait for visible cards,
+open a title, inspect only that account's history, disable and erase.
+Confirm that feedback survives erasure and another account has no access.
+Avoid recording proofs or identifiers in test reports.
+
+### Passive observation retention
+
+Before enabling real collection, assign an operator to run the following
+from the backend environment against the intended deployment at least daily.
+Phase 10 should automate this with a host timer, monitor missed runs and
+alert on persistent backlogs. There is no API background cleanup task.
+
+```bash
+python -m app.scripts.cleanup_interactions --batch-size 500 --batches 10
+```
+
+The job deletes only observations older than 90 days by server receipt time.
+It uses the expiry index order and FOR UPDATE SKIP LOCKED. Each transaction
+selects at most 2,000 victims and one invocation allows up to 100 batches.
+Lock and statement timeouts are 2 and 10 seconds. Earlier batches survive a
+later failure. Re-run after contention or errors. If the default run deletes
+5,000 rows, schedule another bounded pass. A short batch may skip locked
+rows. Check the oldest receipt with a restricted SQL role after maintenance.
+
+```sql
+SELECT min(received_at) AS oldest_observation FROM interaction_events;
+```
+
+The API history cutoff applies even if physical cleanup is delayed. Backup
+expiry must be managed separately. User-requested erasure removes one owner's
+entire passive history atomically. Cleanup never removes consent, feedback,
+ratings, logs or saves.
+
 ## Phase 6.7 — operations runbook
 
 ### Health contracts
