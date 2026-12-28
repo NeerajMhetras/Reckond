@@ -78,7 +78,7 @@ flowchart TD
 
 The implementation repeats fields to apply weights, then uses `TfidfVectorizer(stop_words="english")` and cosine similarity. Title, genres, keywords, cast, crew, authors, publisher, and platforms receive the weights defined in the feature builder; descriptions are included with their default weight.
 
-The TF-IDF feature data is held in a process-global in-memory cache and rebuilt when the ordered set of media IDs changes.
+Each application process refreshes its content and collaborative models in the background when PostgreSQL source generations advance.
 
 ### Collaborative filtering
 
@@ -191,29 +191,17 @@ TMDB requests use retry handling for connection and timeout failures. The curren
 
 ## Redis / Valkey
 
-Redis-compatible storage is used for the recommendation response cache. `REDIS_URL` takes precedence over `VALKEY_URL`; the default is `redis://localhost:6379/0`.
+The recommendation cache uses `REDIS_URL` or `VALKEY_URL` (default
+`redis://localhost:6379/0`). Each request checks account identity and
+database generations before using a `recommendations:v2` entry. Current
+hybrid results and genuine cold-start popularity are cacheable. Degraded
+popularity bypasses Redis. Old keys expire naturally under
+`RECOMMENDATION_CACHE_TTL` (300 seconds by default). Redis failures fall
+back to normal computation. PostgreSQL is required even for cache hits.
 
-```text
-GET /recommendations/for-you
-				│
-				▼
-recommendations:v1:user:{user_id}
-				│
-	 ┌────┴────┐
-	 │         │
-	HIT       MISS
-	 │         │
- response  recommendation engine
-						 │
-						 ▼
-			 JSON cache write
-```
-
-- Cache entries use `recommendations:v1:user:{user_id}`.
-- The default TTL is 300 seconds and is configurable with `RECOMMENDATION_CACHE_TTL`.
-- Redis errors are logged and treated as cache misses or failed writes; the application does not intentionally fail startup when Redis is unavailable.
-- Rating and entertainment-log mutations invalidate a user's recommendation entry.
-- Watchlist, review, and media-import mutations currently do not invalidate that entry.
+Deployment requires a fresh login because access and refresh tokens now
+carry the account revision. See [recommendation infrastructure](backend/RECOMMENDATION_INFRASTRUCTURE.md)
+for the snapshot contract, refresh settings and validation commands.
 
 ## API Endpoints
 
@@ -482,7 +470,7 @@ The values above are illustrative; the field names and response shape follow `Re
 
 ## Performance
 
-Recommendation responses are cached in Redis/Valkey with a configurable five-minute default TTL. The TF-IDF representation is also reused in process memory until the ordered media ID list changes.
+Recommendation responses are cached in Redis/Valkey with a configurable five-minute default TTL. Model-dependent responses require compatible published model generations.
 
 Bulk catalog import performance depends on provider response time and the remote database. The optimized path reduces per-item ORM queries, flushes, and commits by fetching provider data separately and persisting catalog rows in batches.
 
@@ -508,7 +496,7 @@ The IGDB importer is implemented with the same batched persistence architecture,
 - Authenticated routes resolve the user after access-token validation.
 - Secrets and provider credentials are loaded from environment-backed settings rather than committed values.
 
-Current limitations include stateless, non-revocable refresh tokens, no rate-limiting implementation, and the TMDB movie-search request's disabled TLS verification. Password-reset persistence exists as a model, but the user-facing reset flow is not implemented.
+Current limitations include no per-token refresh revocation, no rate-limiting implementation, and the TMDB movie-search request's disabled TLS verification. Password-reset persistence exists as a model, but the user-facing reset flow is not implemented.
 
 ## Screenshots
 

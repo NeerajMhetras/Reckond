@@ -1,9 +1,13 @@
 import asyncio
+import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.health import Probes, router as health_router
+from app.recommendation.diagnostics import export, private_path
 from app.api.routers.auth import router as auth_router
 from app.api.routers.user import router as user_router
 from app.api.routers.entertainment_log import router as entertainment_log_router
@@ -31,21 +35,41 @@ from app.recommendation.lifecycle import ModelManager
 from app.recommendation.refresh import RefreshCoordinator
 
 
+logger = logging.getLogger(__name__)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    await asyncio.to_thread(check_redis)
+    directory = settings.RECOMMENDATION_STATUS_DIR
+    if directory is not None:
+        private_path(directory, os.getpid())
+    logger.info("application_starting")
     models = ModelManager(engine)
     _app.state.recommendation_models = models
+    probes = _app.state.probes = Probes(models, engine, check_redis)
     refresh = RefreshCoordinator(models, settings.RECOMMENDATION_REFRESH)
     _app.state.recommendation_refresh = refresh
+    stop = asyncio.Event()
+    writer = None
     try:
+        await probes.check("redis")
         refresh.start()
+        if directory is not None:
+            writer = asyncio.create_task(export(refresh, directory, stop))
+        logger.info("application_started")
         yield
     finally:
+        logger.info("application_stopping")
+        stop.set()
         try:
             await refresh.shutdown()
         finally:
-            await asyncio.to_thread(close_redis)
+            try:
+                if writer:
+                    await writer
+            finally:
+                await asyncio.to_thread(close_redis)
+                logger.info("application_stopped")
 
 
 app = FastAPI(
@@ -69,6 +93,7 @@ app.add_middleware(
 )
 
 
+app.include_router(health_router)
 app.include_router(user_router)
 app.include_router(entertainment_log_router)
 app.include_router(entertainment_router)

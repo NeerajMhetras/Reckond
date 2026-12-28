@@ -18,7 +18,10 @@ def get_for_you(
     principal: Principal = Depends(get_principal),
     db: Session = Depends(get_db),
 ):
-    state = request.app.state.recommendation_models.capture()
+    manager = request.app.state.recommendation_models
+    manager.metrics.request()
+    state = manager.capture()
     rows, info = recommendations(db, principal, state, redis_client)
+    manager.metrics.response(info)
     response.headers[CACHE_HEADER] = info.outcome
     return rows

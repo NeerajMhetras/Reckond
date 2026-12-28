@@ -56,5 +56,5 @@ def recommendations(db: Session, principal: Principal, state: Published, client)
     if encoded is not None and not store(client, key, encoded, settings.RECOMMENDATION_CACHE_TTL):
         outcome = "write_failure"
     diagnostics = CacheInfo(outcome, mode, decision.content, decision.collaborative, reason, read)
-    logger.info("recommendation_cache", extra=vars(diagnostics))
+    logger.debug("recommendation_cache", extra=vars(diagnostics))
     return rows, diagnostics

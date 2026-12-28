@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-import time
 from sqlalchemy.orm import Session
 
 from app.recommendation.result_loader import load_recommendation_media
@@ -47,7 +46,6 @@ def recommend_for_user(
     limit: int = 10,
     *, state: Published, observe=None, _mark=None,
 ):
-    start = time.perf_counter()
     snapshot, ratings = ratings_snapshot(db, user_id)
     content_status = state.freshness("content", snapshot)
     collaborative_status = state.freshness("collaborative", snapshot)
@@ -66,9 +64,6 @@ def recommend_for_user(
         report(reason)
         return get_popular_media(db=db, user_id=user_id, limit=limit)
 
-    print("ratings query:", time.perf_counter() - start)
-
-
     # --------------------------------
     # Get user's entertainment logs
     # --------------------------------
@@ -80,8 +75,6 @@ def recommend_for_user(
         )
         .all()
     )
-
-    print("ratings + logs:", time.perf_counter() - start)
 
     # --------------------------------
     # Items user has already seen
@@ -117,7 +110,6 @@ def recommend_for_user(
 
     if _mark:
         _mark()
-    content_start = time.perf_counter()
 
     content_model = state.content.model
 
@@ -139,25 +131,15 @@ def recommend_for_user(
 
     if _mark:
         _mark("content_selection")
-    print(f"Content scoring time take: {time.perf_counter() - content_start}")
 
     # ================================================
     # COLLABORATIVE SCORES
     # ================================================
 
-    collaborative_start = time.perf_counter()
-
     collaborative_model = state.collaborative.model
-
-    print(
-        f"Collaborative model retrieval: "
-        f"{time.perf_counter() - collaborative_start:.4f}s",
-        flush=True,
-    )
 
     if _mark:
         _mark()
-    scoring_start = time.perf_counter()
 
     collaborative_results = get_collaborative_recommendations(
         model=collaborative_model,
@@ -167,11 +149,6 @@ def recommend_for_user(
 
     if _mark:
         _mark("collaborative_candidates")
-    print(
-        f"Collaborative scoring: "
-        f"{time.perf_counter() - scoring_start:.4f}s",
-        flush=True,
-    )
 
     if _mark:
         _mark()

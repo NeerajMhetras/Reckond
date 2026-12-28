@@ -1,10 +1,240 @@
 # Reckond recommendation infrastructure
 
+**Phase 6 complete.** Phases 6.6 and 6.7 are closed following the full local
+regression pass. The accepted Phase 6.2 and 6.6 performance exceptions
+remain deferred to Phase 10 with the original targets unchanged.
+
+## Phase 6.7 — operations runbook
+
+### Health contracts
+
+Keep the existing GET / check for compatibility. Use GET /health/live for
+process liveness and GET /health/ready for core traffic routing. Neither
+route schedules refresh work. Both return JSON without identities, versions,
+connection details or exception text.
+
+| Situation | Live | Ready | Recommendation behavior |
+|---|---|---|---|
+| PostgreSQL and both models current | 200 | 200 | Hybrid available for rated accounts |
+| Redis unreachable | 200 | 200 if PostgreSQL responds | `redis=false`, compute eligible responses without cache |
+| Either model missing, empty, stale, ahead or from another epoch | 200 | 200 if PostgreSQL responds | `models_ready=false`, `recommendations=degraded` |
+| PostgreSQL query fails or probe exceeds deadline | 200 | 503 | `ready=false`, `recommendations=unavailable` |
+| Core SELECT succeeds but tracking state cannot be read | 200 | 200 | `recommendations=unavailable`, investigate tracking |
+
+Liveness uses no dependency calls. Readiness runs one Redis PING and a
+PostgreSQL probe concurrently outside the event loop. The latter uses SELECT 1
+and a fixed-size generation query with a 750 ms local statement timeout.
+Each dependency has a one-second caller wait budget and at most one probe in
+flight per worker. Repeated checks share unfinished work. A timeout cannot
+kill a blocked driver thread. Sessions close when the call returns. Configure
+network and driver timeouts for the deployment. Pool checkout pressure can
+also cause 503. Readiness is a sample of this worker. It cannot guarantee
+the next request or validate every database permission. Cold-start popularity
+remains distinct from degraded fallback. A Redis outage alone leaves the
+hybrid readiness indicator unchanged.
+
+### Local inspection and launch
+
+There is no application administrator role. Detailed diagnostics are local
+only. Run as the service account in the backend directory. Set a private,
+absolute runtime directory before launching the API to enable snapshots.
+Use the same setting in the inspection shell.
+
+```bash
+cd backend
+source .venv/bin/activate
+export RECOMMENDATION_STATUS_DIR="$(mktemp -d)"
+printf '%s\n' "$RECOMMENDATION_STATUS_DIR"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+```
+
+In a second shell, set RECOMMENDATION_STATUS_DIR to the printed path.
+The first CLI queries authoritative PostgreSQL state in a read-only
+repeatable-read transaction. The second reads each worker's last file.
+It starts no models and makes no claim that a PID is still live.
+
+```bash
+cd backend
+source .venv/bin/activate
+read -r -p 'Private runtime directory: ' RECOMMENDATION_STATUS_DIR
+export RECOMMENDATION_STATUS_DIR
+curl -fsS http://127.0.0.1:8000/health/live
+curl -sS -i http://127.0.0.1:8000/health/ready
+python -m app.scripts.recommendation_generations
+for f in "$RECOMMENDATION_STATUS_DIR"/recommendation-*.json; do
+  [ -f "$f" ] || continue
+  pid=${f##*-}
+  python -m app.scripts.recommendation_status "${pid%.json}"
+done
+```
+
+Snapshots are disabled by default. The service rejects a configured
+directory without owner-only 0700 permissions, a relative path, a symlink
+or a different owner. Use a trusted parent. Each worker atomically replaces
+a 0600 file roughly every five seconds and removes it on graceful shutdown.
+Check `sampled_at` and PID against the process supervisor. A crash can leave
+a stale file. A write outage logs a warning. Use a local filesystem.
+
+Compare the CLI epoch and source generations with each worker's
+`models.content` and `models.collaborative`. Desired values follow the last
+poll or build validation. Compare published versions only within the same
+epoch. Check lag, freshness, active and pending flags, failures, error
+category, retry time, last duration and dimensions. Content dimensions count
+titles. Collaborative dimensions count users, rated items and ratings.
+Poll and scheduling timestamps are monotonic seconds relative to the file's
+`monotonic` sample. Build history in `metrics.builds` uses UTC timestamps
+and seconds. It retains the most recent start, finish, successful publication,
+failure and rejection when present. A successful build may be rejected at
+publication. Diagnostic sections can straddle a concurrent publication.
+Resample before treating a transient discrepancy as a fault.
+
+`metrics.counts` counts authenticated handler entries, completed responses,
+lookup outcomes, bypasses, write failures, degraded model fallback,
+builds and publications. Missing counters mean zero. A miss can also record
+a write failure. No user labels or request histories are retained. Metrics
+reset on process restart and have no cross-worker aggregation.
+
+Configure Python logging for the `app` namespace at INFO and retain
+LogRecord fields such as `process`, `kind`, `desired`, `published`, `generation`,
+`duration`, `error` and `retry_seconds`. Plain message-only handlers omit
+extra fields. Look for application lifecycle events, `model_target_observed`
+(initial or coalesced), build start and finish, `model_published`,
+`model_publication_rejected`, poll and build failures and recovery.
+Repeated retries and per-request cache diagnostics use DEBUG. Dependency
+and recommendation transitions are rate limited per component and direction
+to one per minute. Inspect counters during rapid flapping. Avoid SQL echo,
+request headers and credential-bearing configuration dumps.
+
+### Configuration and deployment
+
+See `.env.example` for the environment names. Supply actual credentials
+through private settings. Times are seconds. Nested refresh variables
+use the `RECOMMENDATION_REFRESH__` prefix.
+
+| Setting | Default | Constraints and meaning |
+|---|---:|---|
+| POLL_SECONDS | 5 | Positive finite delay after successful polling |
+| CONTENT_DEBOUNCE / CONTENT_MAX_DELAY | 10 / 60 | Nonnegative debounce ≤ positive maximum |
+| COLLABORATIVE_DEBOUNCE / COLLABORATIVE_MAX_DELAY | 2 / 5 | Same rule, separate batch |
+| RETRY_INITIAL / RETRY_MAX | 5 / 300 | Positive finite initial ≤ maximum, exponential with jitter |
+| REDIS_CONNECT_TIMEOUT / REDIS_SOCKET_TIMEOUT | 0.2 / 0.2 | Each positive and ≤30, zero client retries |
+| RECOMMENDATION_CACHE_TTL | 300 | Integer 1–2147483647, retention only |
+| DB_POOL_SIZE / DB_MAX_OVERFLOW | 5 / 10 | Integer 1–1000 and 0–1000 per PostgreSQL application engine |
+| DB_POOL_TIMEOUT | 30 | Pool checkout wait, positive and ≤600 |
+| Uvicorn --workers | Specify 1 initially | Positive process count, controlled by launcher |
+
+Maximum batch delays bound scheduling after observation. Polling, active
+builds, retries and construction add latency. REDIS_URL takes precedence
+over VALKEY_URL. Explicit timeout settings override URL timeout parameters.
+Pool settings retain SQLAlchemy's previous PostgreSQL defaults. Count up to
+15 checked-out connections per API worker with those defaults and budget
+separately for ingestion, other applications, administration and migrations.
+
+Begin with one worker on memory-constrained hosts. Phase 6.6 measured about
+352 MiB initial and 567 MiB peak RSS in the first worker. The sampled
+two-worker load reached about 863 MiB aggregate RSS and 786 MiB PSS.
+Each process independently polls, builds, retains old and new models during
+replacement and owns a pool. Simultaneous builds and rolling restarts can
+increase peak usage. Reserve additional memory for PostgreSQL, Redis,
+ingestion, the OS and headroom. These samples provide no production limit.
+
+### Failure recovery
+
+1. **PostgreSQL.** Check readiness, `model_poll_failed`, the generation
+   CLI, server availability, network, role permissions and pool utilization.
+   Database-backed requests may fail even with a warm cache because a fresh
+   snapshot is required. Restore connectivity. Polling retries automatically.
+   Verify 200 readiness, a successful CLI read, `model_poll_recovered` and
+   convergence of both sources in every worker. If tracking alone fails,
+   check schema and triggers before routing recommendation traffic.
+2. **Redis.** Inspect the readiness Redis flag, read/write failure counters
+   and the cache service's access policy. PING does not certify write access.
+   Restore connectivity and verify recovery on eligible traffic with the
+   X-Recommendation-Cache header. A miss can repopulate an entry. Expect a
+   subsequent hit on the same eligible identity. Generation changes make
+   obsolete entries unreachable and TTL expires them. No flush is needed.
+3. **Construction.** Compare desired and published versions, last failure,
+   retry deadline, duration, dimensions and available memory. Prior valid
+   models remain owned until replaced, subject to freshness checks. Stale
+   rated requests bypass cache and use popularity. Resolve the dependency
+   or input problem, allow backoff to run, then verify a new publication,
+   zero consecutive failures and current matching versions. Empty inputs
+   can legitimately keep hybrid unavailable. Health checks never force builds.
+4. **Restore or clone.** Keep traffic and writers stopped. Confirm the
+   intended destination and isolate Redis from other environments. Follow
+   [the maintenance procedure](#maintenance-restore-and-rollback) to rotate
+   the tracking epoch **before any restored instance serves requests**.
+   Verify a different UUID, all three counters, trigger and pending queue
+   integrity and `python -m app.scripts.recommendation_generations --verify-accounts`
+   returning zero errors. This explicit maintenance scan replaces the old
+   per-account CLI option. Account revisions must exist, be unique and nonzero.
+   Epoch rotation does not revoke signed tokens. Use separate signing secrets
+   for clones and invalidate prior sessions if restoring obsolete identities.
+   Restart all API processes from empty model state and verify the new epoch
+   and eventual convergence before reopening traffic.
+5. **Deploy or restart.** Roll out authentication and recommendation consumers
+   together. Require fresh login for legacy tokens lacking account revision.
+   Drain traffic and send SIGTERM. Allow running builds and database calls
+   to finish. Shutdown fences late publication, joins refresh workers and
+   releases models. On startup expect core readiness before hybrid readiness.
+   Verify each PID independently. A healthy worker can share compatible cached
+   responses while a lagging worker bypasses them.
+
+### Local regression procedure
+
+Use a non-root shell with the existing backend environment, PostgreSQL server
+tools and either Redis or Valkey installed. These tests own their fixtures.
+Run from the repository root and retain the final pytest totals and skip reasons.
+
+```bash
+cd backend
+source .venv/bin/activate
+export TMPDIR=/home/neeraj/Storage/pg-tmp
+mkdir -p "$TMPDIR"
+unset PGHOSTADDR PGSERVICE RECOMMENDATION_STATUS_DIR
+python -m pytest -q -rs tests/test_recommendation_operations.py
+python -m pytest -q -rs tests
+```
+
+Any socket-related skip leaves the associated service checks unverified.
+No additional reference benchmark or migration is required for this phase.
+
+The Phase 6.7 sandbox selection passed 203 tests including all 14 new
+operational cases. Three tests skipped because Unix sockets were unavailable.
+The 63 PostgreSQL cases previously blocked by sandbox socket permissions
+were deselected. The sandbox-only runner capped asyncio selector waits at
+5 ms. These results do not verify the complete local regression suite.
+
+### Phase 6 acceptance checklist
+
+- [x] Architecture, transactional tracking, model ownership, refresh and
+  generation-aware cache implementations are in place.
+- [x] Local Phase 6.6 smoke and reference reports verified with zero reported
+  violations and nine of eleven reference performance targets met.
+- [x] Health, private diagnostics, bounded counters, configuration validation
+  and the recovery runbook implemented.
+- [x] Full local regression validation passed. The project owner confirmed
+  **269/269 tests passed** with `python -m pytest -q -rs tests`.
+- [x] Phase 6.6 closed with correctness accepted and two performance
+  exceptions deferred to Phase 10.
+- [x] Phase 6.7 closed with all 14 operational tests included in the full pass.
+
+### Consolidated Phase 10 work
+
+Preserve the 10% ingestion criterion and accepted Phase 6.2 exceptions for
+two-worker ordinary ingestion (−12.46%) and forced duplicates with two
+(−20.64%) and four workers (−28.64%). The Phase 6.6 exceptions are deferred
+to Phase 10 with their original budgets intact. Direct Redis hit p95 was
+11.96 ms against 5 ms and lightweight endpoint p95 was 116.43 ms against
+100 ms. Review single-worker concurrency degradation, replacement latency,
+larger collaborative datasets, long-run memory and multi-worker capacity
+during production planning. No production sizing guarantee follows from
+the bounded validation.
+
 ## Phase 6.6 — end-to-end validation
 
 **9 of 11 performance targets passed. Both local benchmarks reported zero
-correctness violations. Full correctness acceptance remains pending local
-regression evidence.** The original reports are in
+correctness violations. Correctness accepted after the full local regression pass.** The original reports are in
 `benchmark-results/phase66-20261224T172654Z/`. The smoke report recorded 92
 HTTP observations with zero errors, eight confirmed direct Redis hits and
 eight shared hits across two workers. Both workers published ratings
@@ -35,7 +265,7 @@ The three refresh targets are provisional. The warm computation budget applies
 to service execution alone. HTTP timings also include authentication, snapshot
 access, cache handling, response serialization and transport.
 
-**Proposed Phase 10 technical debt.** Direct Redis hit p95 exceeded budget by
+**Deferred Phase 10 technical debt.** Direct Redis hit p95 exceeded budget by
 6.96 ms over 100 confirmed hits. The lightweight endpoint exceeded its p95
 budget by 16.43 ms across 100 confirmed overlaps. Both targets remain failed.
 The run does not isolate the cause of either miss.
@@ -88,12 +318,13 @@ RSS leaves long-run memory behavior unresolved.
 
 ### Regression evidence
 
-The available full regression log is from the restricted sandbox. It recorded
+The earlier Phase 6.6 regression run used the restricted sandbox. It recorded
 189 passes, 11 failures, 52 setup errors and 3 skips. All 63 unsuccessful
 cases reported PostgreSQL socket binding denials. The rerun excluding them
-had 189 passes and 3 skips. The local pytest cache provides no complete
-pass or skip summary. A local suite result covering the real-service race,
-account reuse, epoch rotation and shutdown tests is still required for sign-off.
+had 189 passes and 3 skips. The subsequent full local Phase 6.7 suite passed
+269/269 tests, including the Phase 6.6 integration cases. This result
+provides the regression evidence for closure. The original Phase 6.6
+local test totals remain unconfirmed.
 
 ### Cross-component checks
 
@@ -204,11 +435,11 @@ Restrict Redis access to trusted services. Reads validate strict JSON types,
 complete type-specific media details, finite scores, uniqueness and list
 bounds. Invalid entries are recomputed and may be replaced. Redis failures
 return the computed response. A failed GET skips SETEX for that request.
-Connect and socket timeouts are 200 ms each, with zero client retries.
+Connect and socket timeouts default to 200 ms each, with zero client retries.
 These are per-operation settings, not a total deadline for DNS, pool waits,
 multiple reads or request execution. Failed computations do not publish.
 
-Structured `recommendation_cache` logs include outcome, lookup outcome,
+Structured DEBUG `recommendation_cache` logs include outcome, lookup outcome,
 mode, both freshness labels and bypass reason, without user IDs, tokens,
 keys or payloads. The response body is unchanged. The low-cardinality
 `X-Recommendation-Cache` header reports `hit`, `miss`, `bypass`,
@@ -782,10 +1013,7 @@ test "$(phase62_query 'SELECT count(*) FROM recommendation_pending')" = 0
 test "$(phase62_query "SELECT count(*) FROM pg_trigger WHERE tgrelid='recommendation_pending'::regclass AND tgname='rec_flush' AND tgdeferrable AND tginitdeferred AND tgenabled='O'")" = 1
 test "$(phase62_query "SELECT count(*) FROM users u FULL JOIN recommendation_user_generations g ON g.user_id=u.id WHERE u.id IS NULL OR g.user_id IS NULL OR g.account_revision='00000000-0000-0000-0000-000000000000' OR g.preference_generation<1")" = 0
 python -m app.scripts.recommendation_generations
-uid=$(phase62_query 'SELECT min(id) FROM users')
-if [[ -n "$uid" ]]; then
-  python -m app.scripts.recommendation_generations --user-id "$uid"
-fi
+python -m app.scripts.recommendation_generations --verify-accounts
 python -m alembic check
 ```
 

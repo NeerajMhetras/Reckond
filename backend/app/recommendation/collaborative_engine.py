@@ -33,6 +33,7 @@ class CollaborativeModel:
 
     # user_id -> set of rated entertainment IDs
     user_item_index: Mapping[int, frozenset[int]]
+    rating_count: int = 0
 
 
 def load_ratings(db: Session):
@@ -82,6 +83,7 @@ def build_collaborative_model(ratings) -> CollaborativeModel:
         centered_vectors=_freeze_nested(centered_vectors),
         vector_norms=MappingProxyType(vector_norms),
         user_item_index=MappingProxyType(user_item_index),
+        rating_count=sum(map(len, user_ratings.values())),
     )
 
 

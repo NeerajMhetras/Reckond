@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import logging
+import time
 from threading import Lock
 from typing import Literal
 from uuid import UUID
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.recommendation import collaborative_engine as cf, content_engine as content
 from app.recommendation.content_metadata import load_media_for_features
 from app.recommendation.generations import GlobalSnapshot, global_snapshot
+from app.recommendation.operations import Metrics
 
 Kind = Literal["content", "collaborative"]
 KINDS = ("content", "collaborative")
@@ -123,6 +125,7 @@ def build_candidate(engine: Engine, kind: Kind, *, _mark=None, _probe=None) -> C
 
 class ModelManager:
     def __init__(self, engine: Engine):
+        self.metrics = Metrics()
         self._engine = engine
         self._lock = Lock()
         self._state = Published()
@@ -138,6 +141,24 @@ class ModelManager:
         with self._lock:
             candidate = getattr(self._state, kind)
             return (candidate.version, candidate.model is None) if candidate else (None, False)
+
+    def ready_for(self, snapshot):
+        with self._lock:
+            return all(self._state.freshness(kind, snapshot) == "current" for kind in KINDS)
+
+    def published_details(self, kind: Kind):
+        # Only constant-time aggregate lookups. No retained model references.
+        with self._lock:
+            candidate = getattr(self._state, kind)
+            if not candidate:
+                return None, False, {}
+            if candidate.model is None:
+                return candidate.version, True, {}
+            if kind == "content":
+                return candidate.version, False, dict(titles=len(candidate.model.media_ids))
+            return candidate.version, False, dict(
+                users=len(candidate.model.user_ratings), items=len(candidate.model.item_vectors),
+                ratings=candidate.model.rating_count)
 
     def read_generations(self) -> GlobalSnapshot:
         with input_session(self._engine) as db:
@@ -157,19 +178,29 @@ class ModelManager:
             if self._closed or self._status[kind].running:
                 return False
             self._status[kind] = BuildStatus(running=True, outcome="building")
+        self.metrics.started(kind)
+        started = time.monotonic()
+        failed = False
         try:
             return self.publish(build_candidate(self._engine, kind))
         except Exception as exc:
+            failed = True
             with self._lock:
                 self._status[kind] = BuildStatus(running=True, error=type(exc).__name__,
                                                  outcome="closed" if self._closed else "failed")
             logger.debug("%s model build failed (%s)", kind, type(exc).__name__)
             return False
         finally:
+            self.metrics.finished(kind, time.monotonic() - started, failed)
             with self._lock:
                 self._status[kind] = replace(self._status[kind], running=False)
 
     def publish(self, candidate: Candidate) -> bool:
+        accepted = self._publish(candidate)
+        self.metrics.publication(candidate, accepted)
+        return accepted
+
+    def _publish(self, candidate: Candidate) -> bool:
         """Validate outside the lock. Concurrent epoch changes invalidate the check."""
         kind = candidate.kind
         with self._lock:

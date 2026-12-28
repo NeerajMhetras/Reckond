@@ -17,6 +17,9 @@ class RefreshSettings(BaseModel):
 
     @model_validator(mode="after")
     def check_retry(self):
+        if (self.content_debounce > self.content_max_delay
+                or self.collaborative_debounce > self.collaborative_max_delay):
+            raise ValueError("debounce must not exceed maximum batching delay")
         if self.retry_initial > self.retry_max:
             raise ValueError("retry_initial must not exceed retry_max")
         return self
@@ -33,7 +36,13 @@ class Settings(BaseSettings):
     FRONTEND_URL: str
     VALKEY_URL: str = "redis://localhost:6379/0"
     REDIS_URL: str | None = None
-    RECOMMENDATION_CACHE_TTL: int = 300
+    RECOMMENDATION_CACHE_TTL: int = Field(default=300, gt=0, le=2147483647)
+    REDIS_CONNECT_TIMEOUT: FiniteFloat = Field(default=.2, gt=0, le=30)
+    REDIS_SOCKET_TIMEOUT: FiniteFloat = Field(default=.2, gt=0, le=30)
+    DB_POOL_SIZE: int = Field(default=5, ge=1, le=1000)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0, le=1000)
+    DB_POOL_TIMEOUT: FiniteFloat = Field(default=30, gt=0, le=600)
+    RECOMMENDATION_STATUS_DIR: Path | None = None
 
     INGESTION_MAX_PENDING: int = Field(default=100, ge=0)
     INGESTION_MAX_ACTIVE: int = Field(default=100, ge=0)

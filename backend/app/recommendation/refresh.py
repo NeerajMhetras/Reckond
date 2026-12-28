@@ -8,6 +8,7 @@ import time
 
 from app.core.config import RefreshSettings
 from app.recommendation.lifecycle import KINDS, Kind, ModelManager, Version
+from app.recommendation.operations import utc
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +90,7 @@ class RefreshCoordinator:
         self._poll_retry = Retry()
         self._next_poll = None
         self._last_poll = None
+        self._last_poll_failure = None
         self._poll_pool = ThreadPoolExecutor(1, thread_name_prefix="model-poll")
         self._build_pool = ThreadPoolExecutor(2, thread_name_prefix="model-build")
         self._tasks = []
@@ -104,7 +106,7 @@ class RefreshCoordinator:
         """Point-in-time metadata for callers on the application loop."""
         batch = self._batches[kind]
         desired = batch.desired
-        published, empty = self.manager.published_version(kind)
+        published, empty, dimensions = self.manager.published_details(kind)
         lag = None
         if not desired:
             freshness = "unknown"
@@ -119,23 +121,27 @@ class RefreshCoordinator:
                     desired=desired.generation if desired else None,
                     published_epoch=str(published.epoch) if published else None,
                     published=published.generation if published else None,
-                    freshness=freshness, lag=lag, active=batch.started is not None,
+                    dimensions=dimensions, freshness=freshness, lag=lag, active=batch.started is not None,
                     pending=batch.due_at is not None, deadline=batch.deadline,
                     started=batch.started, duration=batch.duration,
                     last_publication=batch.last_publication, **vars(batch.retry))
 
     def poll_status(self):
-        return dict(next_poll=self._next_poll, last_success=self._last_poll, **vars(self._poll_retry))
+        return dict(next_poll=self._next_poll, last_success=self._last_poll,
+                    last_failure=self._last_poll_failure, **vars(self._poll_retry))
 
     async def _poll(self):
         try:
             snapshot = await asyncio.get_running_loop().run_in_executor(
                 self._poll_pool, self.manager.read_generations)
         except Exception as exc:
-            self._poll_retry.fail(self.clock(), type(exc).__name__, self.settings, self.jitter)
+            self._last_poll_failure = utc()
+            now = self.clock()
+            self._poll_retry.fail(now, type(exc).__name__, self.settings, self.jitter)
             self._next_poll = self._poll_retry.retry_at
             if self._poll_retry.failures == 1:
-                logger.warning("model_poll_failed", extra=self.poll_status())
+                logger.warning("model_poll_failed", extra=dict(self.poll_status(), dependency="postgres",
+                                                               retry_seconds=self._next_poll - now))
             return
         if self._poll_retry.failures:
             logger.info("model_poll_recovered")
@@ -146,9 +152,12 @@ class RefreshCoordinator:
         for kind, batch in self._batches.items():
             version = Version.from_snapshot(snapshot, kind)
             changed = batch.desired != version
+            initial = batch.desired is None
+            coalesced = batch.due_at is not None
             batch.observe(version, self.manager.published_version(kind)[0], now)
             if changed:
-                logger.info("model_target_observed", extra=self.status(kind))
+                logger.info("model_target_observed", extra=dict(
+                    self.status(kind), initial=initial, coalesced=coalesced))
 
     async def _poll_loop(self):
         while self._closing is None:
@@ -181,7 +190,9 @@ class RefreshCoordinator:
         batch.first_at = batch.due_at = batch.retry.retry_at = None
         batch.started = self.clock()
         if not batch.retry.failures:
-            logger.info("model_build_started", extra=self.status(kind))
+            logger.info("model_build_started", extra=dict(self.status(kind), initial=current is None))
+        else:
+            logger.debug("model_build_retry_started", extra=self.status(kind))
         try:
             accepted = await asyncio.get_running_loop().run_in_executor(
                 self._build_pool, self.manager.build, kind)
@@ -215,11 +226,12 @@ class RefreshCoordinator:
         elif batch.due_at is None:
             batch.observe(batch.desired, published, now)
         if batch.retry.failures == 1:
-            logger.warning("model_build_failed", extra=self.status(kind))
+            logger.warning("model_build_failed", extra=dict(self.status(kind),
+                                                           retry_seconds=batch.retry.retry_at - now))
         elif not batch.retry.failures:
             logger.info("model_build_finished", extra=self.status(kind))
         else:
-            logger.debug("model_build_retry", extra=self.status(kind))
+            logger.debug("model_build_retry", extra=dict(self.status(kind), retry_seconds=batch.retry.retry_at - now))
 
     def _join(self):
         self._poll_pool.shutdown(wait=True, cancel_futures=True)
